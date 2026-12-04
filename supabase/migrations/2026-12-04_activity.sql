@@ -2,11 +2,17 @@
 --   * данные события — в существующей колонке payload jsonb (вид события — payload.k);
 --   * исправления — отдельные добавляемые события (read-fix, wo-set-fix): строки не редактируются,
 --     поэтому upsert с ignoreDuplicates доставляет их на другие устройства без конфликтов.
--- Применять ПОСЛЕ проверки владельцем и ДО публикации 2.0 на GitHub Pages.
+-- Самодостаточна: включает колонки миграций 2026-11-15_care, 2026-11-16_leisure и 2026-11-16_planner.
 -- Без этой миграции клиент 2.0 работает: записи 'act' хранятся на устройстве и уходят после неё.
 -- Повторный запуск безопасен. RLS не меняется: политики «только свои строки» действуют и для новых записей.
 begin;
 
+-- Колонки прежних миграций (care, leisure, planner) — на случай, если какая-то из них не выполнялась
+alter table public.log_entries add column if not exists care_id text;
+alter table public.log_entries add column if not exists minutes integer;
+alter table public.log_entries add column if not exists leisure_start bigint;
+alter table public.log_entries add column if not exists leisure_end bigint;
+alter table public.log_entries add column if not exists category text;
 alter table public.log_entries add column if not exists payload jsonb;
 
 alter table public.log_entries drop constraint if exists log_entries_type_check;
