@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0d0b0a">
   <title>Life RPG</title>
   <!-- ?v=… — метка версии: меняется при каждой публикации, чтобы браузер не брал старые файлы из кэша -->
-  <link rel="stylesheet" href="style.css?v=2026-11-16e">
+  <link rel="stylesheet" href="style.css?v=2026-12-04a">
 </head>
 <body data-active="today" data-right="shop">
 
@@ -28,9 +28,16 @@
         <section id="auth" class="auth"></section>
       </section>
 
+      <section class="panel growth-panel" aria-labelledby="growth-title">
+        <h2 id="growth-title">Развитие</h2>
+        <div id="growth"></div>
+      </section>
+
       <section class="panel">
-        <h2>Характеристики</h2>
-        <div id="stats"></div>
+        <details class="info stats-fold" data-details="classic-stats">
+          <summary>Уровни характеристик (XP)</summary>
+          <div id="stats"></div>
+        </details>
       </section>
 
       <section class="panel">
@@ -48,14 +55,20 @@
 
     <!-- Центр / экран «Квесты» -->
     <div class="col col-center">
+      <!-- Поток действия: занятие, итог, книжная полка -->
+      <section class="panel flow-panel" id="flow" tabindex="-1" aria-live="polite"></section>
+
       <section class="panel today-panel" aria-labelledby="today-title">
         <h2 id="today-title">Сегодня <span id="today-date" class="today-date"></span></h2>
-        <div class="fold" data-fold-section="tasks"><div id="today"></div></div>
-        <div id="care" class="fold care" data-fold-section="care"></div>
-        <div id="leisure-wrap" class="fold care leisure" data-fold-section="leisure">
-          <div id="leisure"></div>
-          <div id="leisure-form-box" class="fold-body"></div>
-          <div id="leisure-details" class="fold-body"></div>
+        <div id="now" class="now"></div>
+        <div class="secondary" aria-label="Второстепенные разделы">
+          <div class="fold" data-fold-section="tasks"><div id="today"></div></div>
+          <div id="care" class="fold care" data-fold-section="care"></div>
+          <div id="leisure-wrap" class="fold care leisure" data-fold-section="leisure">
+            <div id="leisure"></div>
+            <div id="leisure-form-box" class="fold-body"></div>
+            <div id="leisure-details" class="fold-body"></div>
+          </div>
         </div>
       </section>
 
@@ -87,7 +100,18 @@
   </footer>
 
   <!-- Всплывающее сообщение -->
-  <p id="message" class="toast"></p>
+  <p id="message" class="toast" role="status" aria-live="polite"></p>
+
+  <!-- Подтверждение внутри страницы (вместо системного confirm) -->
+  <div id="dlg" class="dlg" hidden role="dialog" aria-modal="true" aria-labelledby="dlg-text">
+    <div class="dlg-box">
+      <p id="dlg-text"></p>
+      <div class="dlg-actions">
+        <button id="dlg-cancel" class="btn">Отмена</button>
+        <button id="dlg-ok" class="btn primary">Да</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Слой эффектов: level-up и ачивки -->
   <div id="fx" class="fx" hidden>
@@ -96,8 +120,13 @@
     <div id="fx-sub" class="fx-sub"></div>
   </div>
 
-  <script src="assets/vendor/supabase.js?v=2026-11-16e"></script>
-  <script src="config.js?v=2026-11-16e"></script>
-  <script src="app.js?v=2026-11-16e"></script>
+  <!-- ?v=… меняются вместе при каждой публикации -->
+  <script src="assets/vendor/supabase.js?v=2026-12-04a"></script>
+  <script src="config.js?v=2026-12-04a"></script>
+  <script src="core.js?v=2026-12-04a"></script>
+  <script src="app.js?v=2026-12-04a"></script>
+  <script src="photos.js?v=2026-12-04a"></script>
+  <script src="screens.js?v=2026-12-04a"></script>
+  <script src="main.js?v=2026-12-04a"></script>
 </body>
 </html>

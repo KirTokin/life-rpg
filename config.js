@@ -91,8 +91,10 @@ const QUESTS = [
 // Игровой день — 04:00–04:00 (HEALTH.dayStartHour), неделя — с понедельника 04:00.
 // Правила действуют с активации: дневные — со следующего игрового дня, недельные — со следующего понедельника.
 // Изменить правила: ДОБАВЬТЕ версию в versions с новым rv и поднимите PLAN.rulesVersion.
+// v3 (Life RPG 2.0): обязательных минимумов, бонусов и поправок к отдыху нет. Активируется при первом
+// открытии 2.0. Бонусы, уже заработанные по v1/v2, сохраняются; поправки к отдыху с дня активации не действуют.
 const PLAN = {
-  rulesVersion: 2,
+  rulesVersion: 3,
   directions: {
     work:   'Работа',
     learn:  'Чтение / обучение',
@@ -145,6 +147,29 @@ const PLAN = {
       weeklyPenalty: 15,     // одна поправка за каждое невыполненное недельное направление
       weeklyPenaltyMax: 30,
       totalPenaltyMax: 60,
+    },
+    // v3: выбор занятий — добровольный. Направления остаются подписями карточек.
+    3: {
+      workdays: [1, 2, 3, 4, 5],
+      daily: { workday: [], weekend: [] },
+      weekly: {},
+      weeklyVolume: {},
+      questDirs: {
+        'work-focus-20': 'work',
+        'read-start-10': 'learn', 'read': 'learn', 'study': 'learn',
+        'gym': 'strength', 'home-str': 'strength',
+        'cardio': 'body', 'cardio-hi': 'body', 'steps': 'body',
+        'write-start-10': 'create',
+        'contact': 'social', 'speech': 'social', 'network': 'social', 'present': 'social',
+      },
+      dayBonus: 0,
+      weekBonus: 0,
+      dailyPenalty: 0,
+      dailyPenaltyMax: 0,
+      weeklyPenalty: 0,
+      weeklyPenaltyMax: 0,
+      totalPenaltyMax: 0,
+      noPenalties: true,     // поправки к отдыху не действуют с дня активации, включая хвост правил v2
     },
   },
 };
@@ -219,34 +244,29 @@ const TASK_TEMPLATES = [
     stages: ['Определить результат', 'Собрать вводные', 'Распределить действия', 'Проверить выполнение', 'Закрыть задачу'] },
 ];
 
-// ===== Здоровье и уход за собой =====
-// Каждое выполненное дело восполняет restorePerTask здоровья (до max).
-// В момент смены «дня здоровья» (dayStartHour, по умолчанию 04:00) за каждое
-// невыполненное вчера дело списывается его penalty.
-// Здоровье считается с даты startDate; дни до неё не учитываются.
-// Ниже shopLockBelow магазин наград закрыт.
+// ===== Игровой день и базовый уход =====
+// Игровой день начинается в dayStartHour (04:00): душ в 00:30 засчитывается вчерашнему дню.
+// С версии 2.0 здоровья (HP), его потери за неотмеченный уход и закрытия магазина нет:
+// базовые дела отмечаются добровольно. Полные дни ухода считаются с startDate.
 const HEALTH = {
-  max: 100,
-  restorePerTask: 1,
   dayStartHour: 4,
   startDate: '2026-11-16',
-  shopLockBelow: 30,
-  // Полный день ухода — все дела одного дня (04:00–04:00). Бонус начисляется один раз за день,
-  // при любом здоровье. Считается из журнала, отдельной записи нет.
+  // Полный день ухода — все дела одного дня (04:00–04:00). Бонус начисляется один раз за день.
+  // Считается из журнала, отдельной записи нет.
   fullDayGold: 5,
 };
 
 // part: morning — утро, day — день, evening — вечер. id не менять: по ним считается история.
 const CARE_TASKS = [
-  { id: 'teeth-am',  part: 'morning', name: 'Почистить зубы утром',        penalty: 4, doneMsg: 'Зубы почищены' },
-  { id: 'exercise',  part: 'morning', name: 'Сделать зарядку — 5–10 минут', penalty: 3, doneMsg: 'Зарядка сделана' },
-  { id: 'breakfast', part: 'morning', name: 'Позавтракать',                penalty: 3, doneMsg: 'Завтрак отмечен' },
-  { id: 'lunch',     part: 'day',     name: 'Пообедать',                   penalty: 3, doneMsg: 'Обед отмечен' },
-  { id: 'water',     part: 'day',     name: 'Пить воду в течение дня',     penalty: 2, doneMsg: 'Вода отмечена' },
-  { id: 'outside',   part: 'day',     name: 'Побыть на улице не меньше 15 минут', penalty: 2, doneMsg: 'Прогулка отмечена' },
-  { id: 'dinner',    part: 'evening', name: 'Поужинать',                   penalty: 3, doneMsg: 'Ужин отмечен' },
-  { id: 'shower',    part: 'evening', name: 'Принять душ',                 penalty: 4, doneMsg: 'Душ принят' },
-  { id: 'teeth-pm',  part: 'evening', name: 'Почистить зубы перед сном',   penalty: 4, doneMsg: 'Зубы почищены' },
+  { id: 'teeth-am',  part: 'morning', name: 'Почистить зубы утром',        doneMsg: 'Зубы почищены' },
+  { id: 'exercise',  part: 'morning', name: 'Сделать зарядку — 5–10 минут', doneMsg: 'Зарядка сделана' },
+  { id: 'breakfast', part: 'morning', name: 'Позавтракать',                doneMsg: 'Завтрак отмечен' },
+  { id: 'lunch',     part: 'day',     name: 'Пообедать',                   doneMsg: 'Обед отмечен' },
+  { id: 'water',     part: 'day',     name: 'Пить воду в течение дня',     doneMsg: 'Вода отмечена' },
+  { id: 'outside',   part: 'day',     name: 'Побыть на улице не меньше 15 минут', doneMsg: 'Прогулка отмечена' },
+  { id: 'dinner',    part: 'evening', name: 'Поужинать',                   doneMsg: 'Ужин отмечен' },
+  { id: 'shower',    part: 'evening', name: 'Принять душ',                 doneMsg: 'Душ принят' },
+  { id: 'teeth-pm',  part: 'evening', name: 'Почистить зубы перед сном',   doneMsg: 'Зубы почищены' },
 ];
 
 const CARE_PARTS = { morning: 'Утро', day: 'День', evening: 'Вечер' };
@@ -277,6 +297,119 @@ const LEISURE = {
     { id: 'movies', name: 'Фильмы / сериалы' },
     { id: 'mixed',  name: 'Смешанное' },
   ],
+};
+
+// ===== Life RPG 2.0: упражнения, книги, вехи =====
+// Единицы измерения. field — где хранится основное число подхода; step — шаг ближайшего рубежа.
+const MEASURES = {
+  reps: { name: 'повторы', unit: 'повт.', field: 'reps', step: 1 },
+  time: { name: 'секунды', unit: 'с', field: 'sec', step: 5 },
+  load: { name: 'вес одной гантели и повторы', unit: 'повт.', field: 'reps', step: 1, kg: true },
+};
+// Стороны: none — обе стороны вместе или симметрично; each — одно число, выполнено каждой стороной;
+// lr — левая и правая записываются раздельно. Для сравнения у lr берётся меньшая сторона.
+const SIDES = ['none', 'each', 'lr'];
+
+// Каталог упражнений. id упражнения и варианта не менять: по ним идут ряды сравнения.
+// Вариант задаёт единицу (measure) и способ учёта сторон (sides). noun — формы слова для 1/2/5.
+// Новую версию определений — поднять EXERCISE_DEFS_VERSION; старые id оставить.
+const EXERCISE_DEFS_VERSION = 1;
+const EXERCISES = [
+  { id: 'squat', name: 'Приседание', noun: ['приседание', 'приседания', 'приседаний'],
+    variants: [
+      { id: 'bw', name: 'Без веса', measure: 'reps' },
+      { id: 'chair', name: 'Вставание со стула', measure: 'reps' },
+      { id: 'goblet', name: 'С гантелью у груди', measure: 'load' },
+    ] },
+  { id: 'pushup', name: 'Отжимание', noun: ['отжимание', 'отжимания', 'отжиманий'],
+    variants: [
+      { id: 'wall', name: 'От стены', measure: 'reps' },
+      { id: 'high', name: 'От высокой опоры', measure: 'reps' },
+      { id: 'low', name: 'От низкой опоры', measure: 'reps' },
+      { id: 'knees', name: 'С колен', measure: 'reps' },
+      { id: 'floor', name: 'Классическое от пола', measure: 'reps' },
+    ] },
+  { id: 'db-row', name: 'Тяга гантели одной рукой', noun: ['повтор', 'повтора', 'повторов'], eachLabel: 'каждой рукой',
+    variants: [
+      { id: 'thigh', name: 'Опора рукой на бедро', measure: 'load', sides: 'lr' },
+      { id: 'support', name: 'Опора на устойчивую поверхность', measure: 'load', sides: 'lr' },
+    ] },
+  { id: 'db-curl', name: 'Сгибания рук с гантелями', noun: ['подъём', 'подъёма', 'подъёмов'], eachLabel: 'каждой рукой',
+    variants: [
+      { id: 'both', name: 'Обеими руками одновременно', measure: 'load' },
+      { id: 'alt', name: 'Попеременно', measure: 'load', sides: 'each' },
+      { id: 'hammer', name: 'Молотковый хват', measure: 'load' },
+    ] },
+  { id: 'glute-bridge', name: 'Ягодичный мост', noun: ['повтор', 'повтора', 'повторов'],
+    variants: [{ id: 'floor', name: 'На полу', measure: 'reps' }] },
+  { id: 'bird-dog', name: 'Рука и нога на четвереньках', noun: ['повтор', 'повтора', 'повторов'], eachLabel: 'каждой стороной',
+    variants: [
+      { id: 'full', name: 'Рука и нога', measure: 'reps', sides: 'each' },
+      { id: 'arm', name: 'Только рука', measure: 'reps', sides: 'each' },
+      { id: 'leg', name: 'Только нога', measure: 'reps', sides: 'each' },
+    ] },
+  { id: 'crunch', name: 'Скручивания', noun: ['скручивание', 'скручивания', 'скручиваний'],
+    variants: [{ id: 'floor', name: 'Лёжа на полу', measure: 'reps' }] },
+  { id: 'leg-raise', name: 'Подъёмы ног лёжа', noun: ['подъём', 'подъёма', 'подъёмов'],
+    variants: [
+      { id: 'bent', name: 'Согнутые ноги', measure: 'reps' },
+      { id: 'straight', name: 'Прямые ноги', measure: 'reps' },
+    ] },
+  { id: 'plank', name: 'Планка', noun: ['секунда', 'секунды', 'секунд'],
+    variants: [
+      { id: 'forearms', name: 'На предплечьях', measure: 'time' },
+      { id: 'knees', name: 'С колен', measure: 'time' },
+    ] },
+];
+
+// Шаблоны тренировок из программ. Программа — только стартовый состав: ограничения её квеста
+// (квота недели, отдых) не мешают записать выполненное в свободном занятии.
+const WORKOUT_PROGRAMS = {
+  'home-strength-v1': {
+    name: 'Стартовая домашняя программа', sets: 2,
+    items: [
+      { exId: 'squat', varId: 'bw' }, { exId: 'pushup', varId: 'wall' }, { exId: 'db-row', varId: 'thigh' },
+      { exId: 'glute-bridge', varId: 'floor' }, { exId: 'bird-dog', varId: 'full' },
+    ],
+  },
+};
+
+// Отметки подходов старой программы (session-mark) → упражнения 2.0. Вариант определяется по тексту
+// выбранного варианта; без варианта, веса или с разными числами сторон запись остаётся в истории без сравнения.
+const LEGACY_PROGRAM_MAP = {
+  'home-strength-v1': {
+    squat: { exId: 'squat', variants: { 'Без веса': 'bw', 'Вставание со стула': 'chair', 'С лёгкой гантелью у груди': 'goblet' } },
+    push: { exId: 'pushup', variants: { 'От стены': 'wall', 'От высокой опоры': 'high', 'От низкой опоры': 'low', 'С колен на коврике': 'knees' } },
+    row: { exId: 'db-row', variants: { 'Опора рукой на бедро, разножка': 'thigh', 'Опора на устойчивую поверхность': 'support' }, sides: ['r', 'l'] },
+    bridge: { exId: 'glute-bridge', variants: {}, defaultVar: 'floor' },
+    'bird-dog': { exId: 'bird-dog', variants: { 'Рука и нога': 'full', 'Только рука': 'arm', 'Только нога': 'leg' }, pairEqual: true },
+  },
+};
+
+// Правила роста: параметры баланса 2.0. Меняются после приёмки здесь, в одном месте.
+const GROWTH_RULES = {
+  version: 1,
+  bookMilestones: [25, 50, 75, 100],   // % конкретного тома
+  targetWindow: 3,                     // ориентир — медиана до трёх последних сопоставимых занятий
+  pauseDays: 5,                        // столько дней без действий — экран возвращения
+  workoutStaleHours: 3,                // занятие прошлого игрового дня закрывается через столько часов после последнего действия
+  rewards: {
+    workout: { xp: 30, gold: 15, perDay: 1, stat: 'strength' },         // за завершённое занятие с подходами
+    reading: { xpPerPage: 1, maxXpPerDay: 30, goldPerXp: 0.5, stat: 'intellect' }, // страницы дня
+  },
+};
+
+// Добровольные цели недели. 0 — цель не задана.
+const GOALS = [
+  { id: 'workouts-week', name: 'Тренировок в неделю', unit: ['тренировка', 'тренировки', 'тренировок'], max: 14 },
+  { id: 'reading-days-week', name: 'Дней с чтением в неделю', unit: ['день', 'дня', 'дней'], max: 7 },
+];
+
+// Отслеживаемое поведение строится на записях развлечений (интервалы и категории).
+const HABIT_OPTIONS = {
+  when: { any: 'в любое время', late: 'поздно — с 22:00 до 04:00' },
+  days: { all: 'все дни', workdays: 'будни', weekend: 'выходные' },
+  metric: { minutes: 'минуты', days: 'дни с этим занятием' },
 };
 
 // ===== Конфиг: награды (цена = 80 🪙 × дни усилий) =====

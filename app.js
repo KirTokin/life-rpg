@@ -75,12 +75,40 @@ function validateConfig() {
     if (careIds.has(t.id)) errors.push(`Повтор id дела: ${t.id}`);
     careIds.add(t.id);
     if (!CARE_PARTS[t.part]) errors.push(`Дело ${t.id}: неизвестная часть дня ${t.part}`);
-    if (!Number.isInteger(t.penalty) || t.penalty < 0) errors.push(`Дело ${t.id}: penalty — целое ≥ 0`);
   });
-  if (!(HEALTH.max > 0) || !(HEALTH.restorePerTask >= 0) || !Number.isFinite(new Date(HEALTH.startDate + 'T00:00:00').getTime())
-      || !(HEALTH.dayStartHour >= 0 && HEALTH.dayStartHour < 24)) {
+  if (!Number.isFinite(new Date(HEALTH.startDate + 'T00:00:00').getTime())
+      || !(HEALTH.dayStartHour >= 0 && HEALTH.dayStartHour < 24) || !(Number.isInteger(HEALTH.fullDayGold) && HEALTH.fullDayGold >= 0)) {
     errors.push('HEALTH: некорректные настройки');
   }
+  // 2.0: упражнения, программы-шаблоны, правила роста
+  const exIds = new Set();
+  EXERCISES.forEach(ex => {
+    if (exIds.has(ex.id)) errors.push(`Повтор id упражнения: ${ex.id}`);
+    exIds.add(ex.id);
+    if (!ex.variants?.length) errors.push(`Упражнение ${ex.id}: нет вариантов`);
+    const vIds = new Set();
+    (ex.variants ?? []).forEach(v => {
+      if (vIds.has(v.id)) errors.push(`Упражнение ${ex.id}: повтор варианта ${v.id}`);
+      vIds.add(v.id);
+      if (!MEASURES[v.measure]) errors.push(`Упражнение ${ex.id}/${v.id}: неизвестная единица ${v.measure}`);
+      if (v.sides !== undefined && !SIDES.includes(v.sides)) errors.push(`Упражнение ${ex.id}/${v.id}: неизвестные стороны ${v.sides}`);
+    });
+  });
+  Object.entries(WORKOUT_PROGRAMS).forEach(([id, pr]) => {
+    if (!PROGRAMS[id]) errors.push(`WORKOUT_PROGRAMS: нет программы ${id}`);
+    pr.items.forEach(i => {
+      if (!EXERCISES.find(ex => ex.id === i.exId)?.variants.some(v => v.id === i.varId)) errors.push(`WORKOUT_PROGRAMS ${id}: неизвестное упражнение ${i.exId}/${i.varId}`);
+    });
+  });
+  Object.values(LEGACY_PROGRAM_MAP).forEach(m => Object.values(m).forEach(c => {
+    const ex = EXERCISES.find(x => x.id === c.exId);
+    if (!ex) errors.push(`LEGACY_PROGRAM_MAP: неизвестное упражнение ${c.exId}`);
+    Object.values(c.variants).concat(c.defaultVar ?? []).forEach(v => {
+      if (ex && !ex.variants.some(x => x.id === v)) errors.push(`LEGACY_PROGRAM_MAP: неизвестный вариант ${c.exId}/${v}`);
+    });
+  }));
+  if (!GROWTH_RULES.bookMilestones.every((p, i, a) => p > 0 && p <= 100 && (i === 0 || p > a[i - 1]))) errors.push('GROWTH_RULES.bookMilestones: возрастающие проценты 1–100');
+  Object.values(GROWTH_RULES.rewards).forEach(r => { if (!statIds.has(r.stat)) errors.push(`GROWTH_RULES.rewards: неизвестный стат ${r.stat}`); });
   LEISURE.allowanceHistory.forEach((h, i) => {
     if (!Number.isFinite(new Date(h.from + 'T00:00:00').getTime())) errors.push(`LEISURE.allowanceHistory[${i}]: некорректная дата`);
     if (i > 0 && !(h.from > LEISURE.allowanceHistory[i - 1].from)) errors.push('LEISURE.allowanceHistory: даты должны возрастать');
@@ -118,7 +146,7 @@ validateConfig();
 
 // ===== Локальное сохранение =====
 const STORAGE_KEY = 'life-rpg-save';
-const SAVE_VERSION = 9;
+const SAVE_VERSION = 10;
 
 // Миграции сохранения. Ключ — версия, ИЗ которой мигрируем.
 // Каждая функция переводит данные ровно на одну версию вперёд.
@@ -139,6 +167,10 @@ const MIGRATIONS = {
   // v8 → v9: занятия программ (session-*), перенос карточки (pick-move), результат программы в payload.prog.
   // Данные не меняются
   8: (data) => ({ ...data, version: 9 }),
+  // v9 → v10 (Life RPG 2.0): новый тип записи 'act' — книги и чтение, свободные занятия и подходы, цели, привычки.
+  // Старые записи не меняются: квесты, покупки, удалённые записи, отметки старой программы и награды остаются
+  // как были; старые занятия программы показываются в истории упражнений через проекцию (core.js).
+  9: (data) => ({ ...data, version: 10 }),
 };
 
 // Прогоняет сохранение через цепочку миграций до текущей версии.
@@ -337,8 +369,10 @@ function isValidEntry(e) {
         && Number.isInteger(minutes) && minutes >= 1 && minutes <= 1440
         && typeof e.category === 'string';
     }
-      case 'claim':
+    case 'claim':
       return typeof e.achievementId === 'string' && Number.isInteger(e.gold) && e.gold >= 0;
+    case 'act':
+      return validActPayload(e.payload);
     case 'care':
       return typeof e.taskId === 'string';
     default:
@@ -532,8 +566,14 @@ function computeState(log) {
     Object.values(stats).forEach(st => gainXp(st, 0, b.stat));
   };
 
+  // Новые действия 2.0: книги и занятия. Их XP и золото вычисляются из проекций (core.js), поэтому
+  // исправление закладки или подхода пересчитывает награду, а повтор нажатия не даёт её дважды.
+  const training = computeTraining(log);
+  const books = computeBooks(log);
+  const actRewards = activityRewards(training, books).map(r => ({ ...r, type: 'reward' }));
+
   // Записи — строго по времени: от этого зависит, какая версия баланса к ним применяется
-  const ordered = [...log].sort((a, b) => a.ts - b.ts);
+  const ordered = [...log, ...actRewards].sort((a, b) => a.ts - b.ts);
 
   for (const e of ordered) {
     if (!isActive(e)) continue;
@@ -549,6 +589,11 @@ function computeState(log) {
       totalXp += e.xp;
       gold += questGold(e, b);
       quests.push(e);
+    } else if (type === 'reward') {
+      gainXp(hero, e.xp, b.hero);
+      if (stats[e.stat]) gainXp(stats[e.stat], e.xp, b.stat);
+      totalXp += e.xp;
+      gold += e.gold;
     } else if (type === 'purchase') {
       gold -= e.cost;
       purchases.push(e);
@@ -567,7 +612,8 @@ function computeState(log) {
   gold += plan.bonusGold;
 
   const fullQuests = quests.filter(isFullCompletion);
-  const view = { hero, stats, totalXp, quests, fullQuests, purchases, careFullDays: careDays.length, careDaysList: careDays, plan };
+  const view = { hero, stats, totalXp, quests, fullQuests, purchases, careFullDays: careDays.length, careDaysList: careDays, plan,
+    training, books, actRewards, goals: computeGoals(log), habits: computeHabits(log) };
   view.achievements = ACHIEVEMENTS.map(a => {
     const result = evaluateCondition(a.condition, view);
     const claim = claims.get(a.id);
@@ -713,7 +759,7 @@ function toRow(e) {
   if (type === 'quest') {
     Object.assign(row, { quest_id: e.questId, stat: e.stat, xp: e.xp, gold: e.gold ?? null });
     if (e.payload !== undefined) row.payload = e.payload; // колонку шлём только когда она нужна
-  } else if (type === 'plan') {
+  } else if (type === 'plan' || type === 'act') {
     row.payload = e.payload;
   } else if (type === 'purchase') {
     Object.assign(row, { reward_id: e.rewardId, cost: e.cost });
@@ -735,7 +781,7 @@ function fromRow(r) {
     Object.assign(e, { questId: r.quest_id, stat: r.stat, xp: r.xp });
     if (r.gold !== null) e.gold = r.gold;
     if (r.payload !== null && r.payload !== undefined) e.payload = r.payload;
-  } else if (r.type === 'plan') {
+  } else if (r.type === 'plan' || r.type === 'act') {
     e.payload = r.payload;
   } else if (r.type === 'purchase') {
     Object.assign(e, { rewardId: r.reward_id, cost: r.cost });
@@ -920,6 +966,11 @@ async function fetchAllRows() {
 let syncing = false;
 let syncAgain = false;
 let syncBlocked = 0; // записи, которые база отклонила (например, миграция БД ещё не выполнена)
+// База без миграции 2026-12-04_activity.sql отклоняет записи 'act'. Чтобы не слать их по одной при каждой
+// синхронизации, после отказа они ждут на устройстве SCHEMA_RETRY_MS и пробуются снова.
+const SCHEMA_RETRY_MS = 10 * 60 * 1000;
+let actSchemaGapUntil = 0;
+let actBlocked = 0;
 
 // Отправляет записи пачкой. Если база отклонила пачку (неизвестный тип записи или колонка),
 // отправляет по одной: принятые синхронизируются, отклонённые остаются на устройстве.
@@ -937,6 +988,7 @@ async function pushRows(entries) {
     if (!rowError.code) throw rowError;
     console.warn('Запись не принята базой:', row.type, row.id, rowError.message);
     rejected.add(row.id);
+    if (row.type === 'act') actSchemaGapUntil = Date.now() + SCHEMA_RETRY_MS;
   }
   return rejected;
 }
@@ -951,14 +1003,18 @@ async function sync() {
   setSyncStatus('⏳ синхронизация…');
 
   try {
-    // 1. Push: отправить неотправленное
-    const pending = save.log.filter(e => !e.synced);
+    // 1. Push: отправить неотправленное (записи 2.0 — если база их принимает)
+    const unsent = save.log.filter(e => !e.synced);
+    const holdAct = Date.now() < actSchemaGapUntil;
+    const pending = holdAct ? unsent.filter(e => entryType(e) !== 'act') : unsent;
+    actBlocked = holdAct ? unsent.length - pending.length : 0;
     if (pending.length) {
       // Запоминаем, что именно отправили (защита от гонки, см. разбор)
       const sentDeleted = new Map(pending.map(e => [e.id, !!e.deleted]));
 
       const rejected = await pushRows(pending);
       syncBlocked = rejected.size;
+      actBlocked += pending.filter(e => rejected.has(e.id) && entryType(e) === 'act').length;
 
       const deletedIds = pending.filter(e => e.deleted && !rejected.has(e.id)).map(e => e.id);
       if (deletedIds.length) {
@@ -984,9 +1040,11 @@ async function sync() {
       showMessage(`После синхронизации отменено записей сверх лимита: ${cancelled}`);
       syncAgain = true; // отправить отмены в облако
     }
-    setSyncStatus(syncBlocked
-      ? `⚠️ база не принимает записей: ${syncBlocked} — нужна SQL-миграция, данные сохранены на устройстве`
-      : `✅ ${new Date().toLocaleTimeString().slice(0, 5)}`);
+    setSyncStatus(actBlocked
+      ? `⚠️ база не принимает записи 2.0 (${actBlocked}) — нужна SQL-миграция 2026-12-04_activity.sql; данные сохранены на устройстве и уйдут после неё`
+      : syncBlocked
+        ? `⚠️ база не принимает записей: ${syncBlocked} — нужна SQL-миграция, данные сохранены на устройстве`
+        : `✅ ${new Date().toLocaleTimeString().slice(0, 5)}`);
   } catch (e) {
     console.error('Ошибка синхронизации:', e);
     setSyncStatus('⚠️ офлайн, данные сохранены локально');
@@ -1060,33 +1118,9 @@ async function commit(entry, before, baseMessage) {
   render();
 
   let msg = baseMessage(after);
-
-  if (after.hero.level > before.hero.level) {
-    const oldTier = avatarTier(before.hero.level);
-    const newTier = avatarTier(after.hero.level);
-    showEffect(
-      ASSETS.levelUp,
-      `Уровень ${after.hero.level}`,
-      newTier !== oldTier ? `Новый облик: ${newTier.name}` : 'Герой стал сильнее'
-    );
-  }
-
-  // Минимумы плана: бонус дня и недели (только при действии, не при загрузке)
-  const today = gameDayKey(Date.now());
-  const r = after.plan.rules;
-  if (after.plan.bonusDays.has(today) && !before.plan.bonusDays.has(today)) msg += ` · Дневной минимум выполнен · ещё +${r.dayBonus} монет`;
-  if (after.plan.bonusDays.size < before.plan.bonusDays.size) msg += ' · Дневной минимум больше не выполнен';
-  const wk = weekKeyOf(today);
-  if (after.plan.bonusWeeks.has(wk) && !before.plan.bonusWeeks.has(wk)) msg += ` · Недельный минимум выполнен · ещё +${r.weekBonus} монет`;
-
-  // Ачивки, открывшиеся этим действием: эффекта нет, только сообщение
-  after.achievements.forEach((a, i) => {
-    if (!a.unlocked || before.achievements[i].unlocked) return;
-    msg += a.claimed
-      ? ` · 🏆 ${a.name} снова получена (+${a.claimGold} 🪙)`
-      : ` · 🏆 Доступна награда: ${a.name}`;
-  });
-
+  // Уровень и ачивки, открывшиеся этим действием (уровень уже упомянут в baseMessage квеста)
+  const notes = celebrate(before, after).filter(n => !n.startsWith('🎉') || !msg.includes('Уровень героя'));
+  if (notes.length) msg += ` · ${notes.join(' · ')}`;
   showMessage(msg);
   sync();
   return true;
@@ -1165,18 +1199,13 @@ async function completeQuest(questId, meta = {}) {
   return ok ? 'saved' : 'error';
 }
 
-function buyReward(rewardId) {
+async function buyReward(rewardId) {
   const reward = REWARDS.find(r => r.id === rewardId);
   if (!reward) {
     console.error('Награда не найдена:', rewardId);
     return;
   }
-  const before = getState();
-  const hp = getHealth().hp;
-  if (hp < HEALTH.shopLockBelow) {
-    showMessage(`Магазин закрыт: здоровье ${hp} — нужно ${HEALTH.shopLockBelow} или больше`);
-    return;
-  }
+  let before = getState();
   if (reward.retired) {
     showMessage('Эта позиция больше не продаётся');
     return;
@@ -1195,7 +1224,14 @@ function buyReward(rewardId) {
     return;
   }
   const effect = lv ? ` ${leisurePackEffect(reward, lv)}.` : '';
-  if (!confirm(`Купить «${reward.name}» за ${reward.cost} 🪙?${effect}`)) return;
+  if (!(await ask(`Купить «${reward.name}» за ${reward.cost} 🪙?${effect}`, { ok: 'Купить' }))) return;
+  absorbDisk();
+  before = getState();
+  if (before.gold < reward.cost || rewardLeft(reward) <= 0) {
+    showMessage('Покупка уже недоступна: баланс или лимит изменились');
+    render();
+    return;
+  }
 
   const entry = {
     id: crypto.randomUUID(),
@@ -1251,10 +1287,33 @@ function describeEntry(e) {
     return `получение награды за ачивку «${a ? a.name : e.achievementId}»`;
   }
   if (type === 'plan') return `изменение плана (${e.payload?.op})`;
+  if (type === 'act') return describeAct(e);
   if (e.payload?.names?.project) return `подход «${e.payload.names.project} › ${e.payload.names.stage}»`;
   if (e.payload?.prog) return `результат занятия «${QUESTS.find(x => x.id === e.questId)?.name ?? e.questId}» (${e.payload.prog.done} из ${e.payload.prog.total}, +${e.xp} XP)`;
   const q = QUESTS.find(x => x.id === e.questId);
   return `квест «${q ? q.name : e.questId}»`;
+}
+
+// Подпись события 2.0 для подтверждения отмены
+function describeAct(e) {
+  const p = e.payload;
+  const v = getState();
+  const book = p.bookId ? v.books.books.get(p.bookId) : null;
+  switch (p.k) {
+    case 'read': return `запись чтения «${book?.title ?? 'книга'}»: до с. ${p.to}`;
+    case 'read-fix': return `исправление записи чтения`;
+    case 'book-add': return `добавление книги «${p.title}» (её записи чтения скроются)`;
+    case 'book-set': case 'book-select': return `изменение книги «${book?.title ?? ''}»`;
+    case 'wo-set': return 'подтверждённый подход';
+    case 'wo-set-fix': return 'исправление подхода';
+    case 'wo-start': return 'начало занятия (вместе со всеми его подходами)';
+    case 'wo-finish': return 'завершение занятия (оно снова станет незавершённым)';
+    case 'wo-discard': return 'закрытие пустого занятия';
+    case 'wo-item': return 'изменение состава занятия';
+    case 'goal-set': return 'изменение цели недели';
+    case 'habit-set': return 'изменение отслеживаемой привычки';
+    default: return 'действие';
+  }
 }
 
 async function undoLast() {
@@ -1269,7 +1328,7 @@ async function undoLast() {
   const reopen = sess && sess.day === gameDayKey(Date.now());
   const note = sess ? (reopen ? ' Занятие снова откроется с отметками — можно исправить и завершить заново.'
     : ' Занятие прошлого дня не откроется для повторного заработка.') : '';
-  if (!confirm(`Отменить ${describeEntry(last)}?${note}`)) return;
+  if (!(await ask(`Отменить ${describeEntry(last)}?${note}`, { ok: 'Отменить действие', cancel: 'Оставить' }))) return;
   const prevSynced = last.synced;
   last.deleted = true;
   last.synced = false;
@@ -1292,7 +1351,7 @@ async function undoLast() {
 }
 
 async function resetAll() {
-  if (!confirm('Сбросить весь прогресс НА ВСЕХ УСТРОЙСТВАХ? Отменить сброс будет нельзя.')) return;
+  if (!(await ask('Сбросить весь прогресс НА ВСЕХ УСТРОЙСТВАХ? Отменить сброс будет нельзя. Фото на устройстве останутся.', { ok: 'Сбросить', danger: true }))) return;
   save.log.forEach(e => {
     if (isActive(e)) {
       e.deleted = true;
@@ -1480,7 +1539,6 @@ function renderAuth() {
 
 function render() {
   const view = getState();
-  const health = getHealth();
   const tier = avatarTier(view.hero.level);
   const top = dominantStat(view.stats);
   const frame = top ? top.color : 'var(--gold)';
@@ -1493,7 +1551,6 @@ function render() {
       <img class="avatar" src="${tier.image}" alt="${tier.name}">
     </div>
     <h1>${tier.name} <span class="lvl">· ур. ${view.hero.level}</span></h1>
-    ${renderHealthBar(health)}
     ${renderLevelBar(view.hero, BALANCE.hero)}
     <div class="bar-label">
       Всего опыта: ${view.totalXp} · <span class="gold">${goldLabel(view.gold)}</span>
@@ -1536,10 +1593,9 @@ function render() {
   if (projectsTab) renderProjects();
   else setHtml('quests', html`${QUESTS.filter(q => q.stat === questStat.id).map(q => renderCatalogRow(q, questStat, view.plan.rules, picksToday))}`);
 
-  const shopLocked = health.hp < HEALTH.shopLockBelow;
   setHtml('shop', html`
-    ${shopLocked ? html`<p class="shop-locked">🔒 Магазин закрыт: здоровье ${health.hp} из ${HEALTH.max}. Откроется при ${HEALTH.shopLockBelow}+ — выполняй дела ухода за собой.</p>` : ''}
-    ${REWARDS.filter(r => !r.retired).map(r => rewardButton(r, view, health))}`);
+    <p class="today-note">Золото: ${goldLabel(view.gold)}. Магазин открыт всегда — пропуски и неотмеченные дела его не закрывают.</p>
+    ${REWARDS.filter(r => !r.retired).map(r => rewardButton(r, view))}`);
 
     const unlockedCount = view.achievements.filter(a => a.unlocked).length;
   setHtml('achievements', html`
@@ -1560,10 +1616,13 @@ function render() {
         </div>`;
     })}`);
   document.querySelectorAll('.ach-badge').forEach(el => { el.textContent = view.readyCount || ''; });
+  renderNow(view);      // «Сегодня»: книга, тренировка, возвращение, цели, подсказки (screens.js)
+  renderGrowth(view);   // «Герой»: ветки развития, неделя, фото, привычки (screens.js)
+  renderFlow(view);     // занятие, итог, полка (screens.js)
   renderToday();
   scheduleRestTimer();
-  renderCare(health, view);
-  renderLeisure(view, health);
+  renderCare(view);
+  renderLeisure(view);
   updatePendingBadge();
   updateBackupHint();
   updateConfigWarning();
@@ -1577,6 +1636,86 @@ function showMessage(text) {
   el.classList.add('visible');
   clearTimeout(messageTimer);
   messageTimer = setTimeout(() => el.classList.remove('visible'), 4000);
+}
+
+// Подтверждение внутри страницы вместо confirm(): работает на телефоне и во встроенных окнах.
+// Возвращает Promise<boolean>. Esc и «Отмена» — false.
+let askChain = Promise.resolve();
+function ask(text, { ok = 'Да', cancel = 'Отмена', danger = false } = {}) {
+  const run = () => new Promise(resolve => {
+    const box = document.getElementById('dlg');
+    const prevFocus = document.activeElement;
+    document.getElementById('dlg-text').textContent = text;
+    const okBtn = document.getElementById('dlg-ok');
+    const cancelBtn = document.getElementById('dlg-cancel');
+    okBtn.textContent = ok;
+    okBtn.classList.toggle('danger', danger);
+    cancelBtn.textContent = cancel;
+    cancelBtn.hidden = cancel === null;
+    box.hidden = false;
+    okBtn.focus();
+    const done = (v) => {
+      box.hidden = true;
+      okBtn.onclick = cancelBtn.onclick = null;
+      box.onkeydown = null;
+      prevFocus?.focus?.({ preventScroll: true });
+      resolve(v);
+    };
+    okBtn.onclick = () => done(true);
+    cancelBtn.onclick = () => done(false);
+    box.onkeydown = (e) => {
+      if (e.key === 'Escape') done(false);
+      if (e.key === 'Tab') { // фокус не уходит из диалога
+        const f = [okBtn, cancelBtn].filter(b => !b.hidden);
+        const i = f.indexOf(document.activeElement);
+        e.preventDefault();
+        f[(i + (e.shiftKey ? -1 : 1) + f.length) % f.length].focus();
+      }
+    };
+  });
+  const p = askChain.then(run);
+  askChain = p.catch(() => {});
+  return p;
+}
+
+// Повышение уровня и открытые ачивки после действия (эффект — только при действии игрока)
+function celebrate(before, after) {
+  const notes = [];
+  if (after.hero.level > before.hero.level) {
+    const oldTier = avatarTier(before.hero.level);
+    const newTier = avatarTier(after.hero.level);
+    showEffect(ASSETS.levelUp, `Уровень ${after.hero.level}`, newTier !== oldTier ? `Новый облик: ${newTier.name}` : 'Герой стал сильнее');
+    notes.push(`🎉 Уровень героя ${after.hero.level}`);
+  }
+  after.achievements.forEach((a, i) => {
+    if (!a.unlocked || before.achievements[i].unlocked) return;
+    notes.push(a.claimed ? `🏆 ${a.name} снова получена (+${a.claimGold} 🪙)` : `🏆 Доступна награда: ${a.name}`);
+  });
+  return notes;
+}
+
+// Запись событий 2.0 (type 'act') одной операцией. Возвращает сохранённые записи или null.
+// При ошибке записи журнал возвращается к прежнему виду, введённое остаётся в форме — можно повторить.
+async function writeActs(payloads, { quiet = false } = {}) {
+  const now = Date.now();
+  const entries = payloads.map((p, i) => ({ id: crypto.randomUUID(), type: 'act', payload: { ...p, v: 1 }, ts: now + i, synced: false }));
+  const bad = entries.find(e => !validActPayload(e.payload));
+  if (bad) {
+    console.error('Некорректное событие:', bad.payload);
+    showMessage('⚠️ Некорректные данные — проверь введённые значения');
+    return null;
+  }
+  save.log.push(...entries);
+  const ok = await storage.save(save);
+  if (!ok) {
+    save.log = save.log.filter(e => !entries.includes(e));
+    saveRevision++;
+    if (!quiet) render();
+    showMessage('⚠️ Не удалось сохранить на устройстве. Введённое осталось на месте — попробуй ещё раз.');
+    return null;
+  }
+  sync();
+  return entries;
 }
 
 // ===== Бэкап =====
@@ -1623,7 +1762,7 @@ async function importSave(file) {
   try {
     const data = migrate(JSON.parse(await file.text()));
     if (!data || !isValidSave(data)) {
-      alert('Файл не похож на сохранение Life RPG или создан более новой версией игры');
+      showMessage('⚠️ Файл не похож на сохранение Life RPG или создан более новой версией игры');
       return;
     }
         const added = mergeEntries(data.log, false);
@@ -1634,7 +1773,7 @@ async function importSave(file) {
       (cancelled ? `, отменено сверх лимита: ${cancelled}` : ''));
     sync();
   } catch (e) {
-    alert('Не удалось прочитать файл: ' + e.message);
+    showMessage('⚠️ Не удалось прочитать файл: ' + e.message);
   }
 }
 
@@ -1654,35 +1793,39 @@ document.getElementById('auth').addEventListener('submit', async (e) => {
 
 document.getElementById('auth').addEventListener('click', async (e) => {
   if (e.target.id !== 'logout-btn') return;
-  if (!confirm('Выйти? Локальные данные останутся на этом устройстве.')) return;
+  if (!(await ask('Выйти? Локальные данные останутся на этом устройстве. Фото этого аккаунта будут скрыты до входа.', { ok: 'Выйти' }))) return;
   await db.auth.signOut();
 });
 
-// Проверяет, чьи данные лежат на устройстве. true — можно синхронизировать.
+// Проверяет, чьи данные лежат на устройстве. true — можно синхронизировать, false — данные другого аккаунта.
 function checkOwner(user) {
   if (save.ownerId === user.id) return true;
-
   if (save.ownerId === null) {
     // Данные набраны без входа — присваиваем их этому аккаунту
     save.ownerId = user.id;
     storage.save(save);
     return true;
   }
+  return false;
+}
 
-  const ok = confirm(
-    'Данные на этом устройстве принадлежат другому аккаунту.\n\n' +
-    'OK — убрать их с устройства (копия сохранится в резерв) и загрузить данные текущего аккаунта.\n' +
-    'Отмена — выйти из аккаунта, ничего не меняя.'
-  );
-  if (!ok) return false;
-
+// Данные на устройстве принадлежат другому аккаунту: спросить, убрать ли их (с резервной копией)
+async function resolveOwnerConflict(user) {
+  const ok = await ask('Данные на этом устройстве принадлежат другому аккаунту. Убрать их с устройства (копия сохранится в резерв) и загрузить данные текущего аккаунта? «Отмена» — выйти, ничего не меняя.',
+    { ok: 'Загрузить данные аккаунта' });
+  if (!ok) {
+    await db.auth.signOut();
+    return;
+  }
   storage.archive(save);
   save.log = [];
   save.ownerId = user.id;
   clearTodayDraft();
-  storage.save(save, { replace: true });
+  await storage.save(save, { replace: true });
+  currentUser = user;
+  renderAuth();
   render();
-  return true;
+  sync();
 }
 
 db.auth.onAuthStateChange((event, session) => {
@@ -1691,7 +1834,7 @@ db.auth.onAuthStateChange((event, session) => {
 
   if (user && isLogin && !checkOwner(user)) {
     // Через setTimeout: внутри этого обработчика нельзя ждать другие запросы Supabase
-    setTimeout(() => db.auth.signOut(), 0);
+    setTimeout(() => resolveOwnerConflict(user), 0);
     return;
   }
 
@@ -1702,6 +1845,7 @@ db.auth.onAuthStateChange((event, session) => {
   currentUser = user;
   if (!currentUser) syncStatus = '';
   renderAuth();
+  if (typeof onProfileChange === 'function') onProfileChange(); // фото и подсказки — по текущему профилю
   if (currentUser && isLogin) setTimeout(sync, 0);
   else if (event === 'INITIAL_SESSION') setTimeout(closeStaleSessions, 0); // без входа — по локальным данным
 });
@@ -1709,23 +1853,25 @@ db.auth.onAuthStateChange((event, session) => {
 // ===== Раскладка: экраны и вкладки =====
 // Состояние интерфейса: что открыто. Запоминается на устройстве.
 const UI_KEY = 'life-rpg-ui';
-const UI_VERSION = 2; // v2: появился экран «Сегодня», он открывается первым
-const SCREENS = ['today', 'hero', 'quests', 'shop', 'achievements'];
+const UI_VERSION = 3; // v3 (2.0): «Сегодня» — книга и тренировка; план, уход и развлечения свёрнуты по умолчанию
+const SCREENS = ['today', 'hero', 'quests', 'shop', 'achievements', 'flow'];
+// Второстепенные разделы «Сегодня» свёрнуты, пока игрок их не раскроет
+const FOLD_DEFAULTS = { tasks: false, care: false, leisure: false };
 const ui = { v: UI_VERSION, screen: 'today', right: 'shop', questStat: STATS[0].id, folds: {}, open: {} };
 try {
   const stored = JSON.parse(localStorage.getItem(UI_KEY)) || {};
   if (stored.v === UI_VERSION) Object.assign(ui, stored);
-  else Object.assign(ui, { right: stored.right ?? ui.right, questStat: stored.questStat ?? ui.questStat });
+  else Object.assign(ui, { right: stored.right ?? ui.right, questStat: stored.questStat ?? ui.questStat, open: stored.open ?? {} });
 } catch (e) {
   // хранилище недоступно — используем значения по умолчанию
 }
-if (!SCREENS.includes(ui.screen)) ui.screen = 'today';
+if (!SCREENS.includes(ui.screen) || ui.screen === 'flow') ui.screen = 'today'; // поток (занятие, итог) восстанавливается отдельно
 if (!ui.folds || typeof ui.folds !== 'object') ui.folds = {};
 if (!ui.open || typeof ui.open !== 'object') ui.open = {}; // раскрытые карточки заданий
 
 // Сворачиваемые подблоки «Сегодня»: шапка видна всегда, тело скрывается. По умолчанию раскрыты.
 function isFoldOpen(id) {
-  return ui.folds[id] !== false;
+  return id in ui.folds ? ui.folds[id] !== false : (FOLD_DEFAULTS[id] ?? true);
 }
 
 function applyFolds() {
@@ -1818,54 +1964,9 @@ function careDoneToday(taskId) {
     && e.taskId === taskId && careDayKey(e.ts) === today) ?? null;
 }
 
-// Здоровье из журнала. По каждому дню с startDate: сначала +restorePerTask за выполненные дела
-// (не выше max), затем, если день уже закончился, −penalty за каждое невыполненное.
-let healthCache = { key: null, value: null };
-function getHealth() {
-  const today = careDayKey(Date.now());
-  const key = `${saveRevision}|${today}`;
-  if (healthCache.key === key) return healthCache.value;
-
-  const doneByDay = new Map();
-  for (const e of save.log) {
-    if (!isActive(e) || entryType(e) !== 'care') continue;
-    if (!CARE_TASKS.some(t => t.id === e.taskId)) continue;
-    const day = careDayKey(e.ts);
-    if (day < HEALTH.startDate) continue;
-    if (!doneByDay.has(day)) doneByDay.set(day, new Set());
-    doneByDay.get(day).add(e.taskId);
-  }
-
-  let hp = HEALTH.max;
-  let lastPenalty = 0;
-  for (let day = HEALTH.startDate; day <= today; day = nextDayKey(day)) {
-    const done = doneByDay.get(day) ?? new Set();
-    hp = Math.min(HEALTH.max, hp + done.size * HEALTH.restorePerTask);
-    if (day < today) {
-      const penalty = CARE_TASKS.filter(t => !done.has(t.id)).reduce((sum, t) => sum + t.penalty, 0);
-      hp = Math.max(0, hp - penalty);
-      lastPenalty = penalty;
-    }
-  }
-  const started = today >= HEALTH.startDate;
-  const doneToday = started ? (doneByDay.get(today)?.size ?? 0) : 0;
-  const value = { hp, started, lastPenalty, doneToday };
-  healthCache = { key, value };
-  return value;
-}
-
-function renderHealthBar(health) {
-  const pct = health.hp / HEALTH.max * 100;
-  const level = health.hp < HEALTH.shopLockBelow ? 'low' : health.hp < 60 ? 'mid' : 'high';
-  return html`
-    <div class="hp-row" title="Здоровье">
-      <span class="hp-label">❤ Здоровье</span>
-      <div class="bar hp-bar ${level}" role="progressbar" aria-label="Здоровье"
-           aria-valuemin="0" aria-valuemax="${HEALTH.max}" aria-valuenow="${health.hp}">
-        <div class="bar-fill" style="width: ${pct}%"></div>
-      </div>
-      <span class="hp-value">${health.hp}/${HEALTH.max}</span>
-    </div>`;
+// Сколько дел ухода отмечено за текущий игровой день. Здоровья (HP) и его потери с 2.0 нет.
+function careDoneCount() {
+  return CARE_TASKS.filter(t => careDoneToday(t.id)).length;
 }
 
 let careDayShown = careDayKey(Date.now());
@@ -1888,22 +1989,21 @@ function partProgress(part) {
   return { done: tasks.filter(t => careDoneToday(t.id)).length, total: tasks.length };
 }
 
-function renderCare(health, view) {
+function renderCare(view) {
   careDayShown = careDayKey(Date.now());
-  const startLabel = new Date(HEALTH.startDate + 'T12:00:00').toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
+  const doneToday = careDoneCount();
   const next = view.achievements.find(a => a.condition.type === 'careDays' && !a.unlocked);
   const hour = String(HEALTH.dayStartHour).padStart(2, '0');
   setHtml('care', html`
     <h3 class="fold-title"><button class="fold-head" data-fold="care" aria-expanded="true" aria-controls="fold-body-care">
         <span class="fold-arrow" aria-hidden="true"></span>
-        <span class="fold-name">Уход · ${health.doneToday}/${CARE_TASKS.length}</span>
-        <span class="fold-sum">♥ ${health.hp}/${HEALTH.max}</span>
+        <span class="fold-name">Базовый уход</span>
+        <span class="fold-sum">${doneToday}/${CARE_TASKS.length} по желанию</span>
       </button></h3>
     <div class="fold-body" id="fold-body-care">
     <p class="today-note care-rule">
       Полных дней: ${view.careFullDays}${next ? ` · до «${next.name}»: ${next.current} из ${next.target}` : ' · все рубежи пройдены'}
     </p>
-    ${health.hp < HEALTH.shopLockBelow ? html`<p class="shop-locked">Здоровье ${health.hp}: магазин закрыт до ${HEALTH.shopLockBelow}. Заработанное золото сохраняется.</p>` : ''}
     ${Object.entries(CARE_PARTS).map(([part, label]) => {
       const tasks = CARE_TASKS.filter(t => t.part === part);
       if (!tasks.length) return '';
@@ -1913,7 +2013,7 @@ function renderCare(health, view) {
           <div class="care-part-name">${label} · ${p.done}/${p.total}${p.done === p.total ? ' ✓' : ''}</div>
           ${tasks.map(t => {
             const done = Boolean(careDoneToday(t.id));
-            const badge = done ? (health.hp < HEALTH.max ? `+${HEALTH.restorePerTask} ♥` : '') : `−${t.penalty}`;
+            const badge = done ? 'сделано' : '';
             return html`
               <button class="care-task ${done ? 'done' : ''}" data-care="${t.id}" aria-pressed="${done ? 'true' : 'false'}" ${careBusy ? 'disabled' : ''}>
                 <span class="care-check" aria-hidden="true">${done ? '✓' : ''}</span>
@@ -1926,12 +2026,10 @@ function renderCare(health, view) {
     <details class="info" data-details="care-rules" ${detailsAttr('care-rules')}>
       <summary>Как считается</summary>
       <ul>
-        <li>Каждое отмеченное дело: +${HEALTH.restorePerTask} к здоровью, максимум ${HEALTH.max}.</li>
-        <li>День ухода длится с ${hour}:00 до ${hour}:00. В ${hour}:00 за каждое невыполненное вчера дело здоровье снижается на число рядом с делом.</li>
-        <li>Все ${CARE_TASKS.length} дел за день: +${HEALTH.fullDayGold} монет, при любом здоровье.</li>
+        <li>Отметка добровольная: неотмеченное дело ничего не отнимает и ничего не закрывает.</li>
+        <li>День ухода длится с ${hour}:00 до ${hour}:00.</li>
+        <li>Все ${CARE_TASKS.length} дел за день: +${HEALTH.fullDayGold} монет.</li>
         <li>Достижения ухода считают полные дни накопительно: пропуск не отнимает прежние дни.</li>
-        <li>Ниже ${HEALTH.shopLockBelow} здоровья магазин закрыт; золото и полученные награды сохраняются.</li>
-        <li>${health.started ? (health.lastPenalty ? `Вчера здоровье снизилось на ${health.lastPenalty}.` : 'Вчера снижения не было.') : `Здоровье считается с ${startLabel}.`}</li>
       </ul>
     </details>
     </div>`);
@@ -2126,8 +2224,7 @@ function leisurePackEffect(r, lv) {
   return `Погасит долг ${lv.debt} мин, станет доступно ${after} мин`;
 }
 
-function rewardButton(r, view, health) {
-  const shopLocked = health.hp < HEALTH.shopLockBelow;
+function rewardButton(r, view) {
   const left = rewardLeft(r);
   const affordable = view.gold >= r.cost;
   let fits = true;
@@ -2139,7 +2236,7 @@ function rewardButton(r, view, health) {
       : affordable ? leisurePackEffect(r, lv) : note;
   }
   if (r.limit) note += ` · осталось ${PERIOD_NAMES[r.limit.period]}: ${Math.max(left, 0)}`;
-  const available = affordable && left > 0 && fits && !shopLocked;
+  const available = affordable && left > 0 && fits;
   return html`
     <button class="quest reward" data-reward="${r.id}" ${available ? '' : 'disabled'}>
       <span class="quest-main">${r.icon} ${r.name}<small>${note}</small></span>
@@ -2165,7 +2262,7 @@ function localInputValue(t) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function renderLeisure(view, health) {
+function renderLeisure(view) {
   const lv = getLeisure();
   const today = careDayKey(Date.now());
   const modeName = LEISURE.modes[lv.today.mode];
@@ -2217,9 +2314,8 @@ function renderLeisure(view, health) {
     </div>
     ${leisureUi.panel === 'buy' ? html`
       <div class="leisure-buy">
-        ${health.hp < HEALTH.shopLockBelow ? html`<p class="shop-locked">Здоровье ${health.hp}: новые покупки закрыты до ${HEALTH.shopLockBelow}. Купленные минуты и переходный запас можно тратить.</p>` : ''}
         <p class="today-note">Золото: ${view.gold} · 1 монета = 3 мин · в запасе не больше ${LEISURE.maxBalance} мин</p>
-        ${REWARDS.filter(r => r.minutes && !r.retired).map(r => rewardButton(r, view, health))}
+        ${REWARDS.filter(r => r.minutes && !r.retired).map(r => rewardButton(r, view))}
       </div>` : ''}
     </div>`);
 
@@ -2366,7 +2462,7 @@ async function saveLeisure(form) {
 async function cancelEntry(id) {
   const e = save.log.find(x => x.id === id && isActive(x));
   if (!e) return;
-  if (!confirm(`Отменить ${describeEntry(e)}?`)) return;
+  if (!(await ask(`Отменить ${describeEntry(e)}?`, { ok: 'Отменить запись', cancel: 'Оставить' }))) return;
   const prevSynced = e.synced;
   e.deleted = true;
   e.synced = false;
@@ -2610,8 +2706,12 @@ function computePlan(log, now) {
     }
   }
 
+  // 2.0: поправки к отдыху отключены с дня активации правил без штрафов (или с сегодняшнего дня, если запись
+  // активации ещё не сохранена). Прошлые дни остаются как были — история не переписывается.
+  const offAct = acts.filter(a => a.rules.noPenalties).map(a => a.day).sort()[0];
+  const penaltyOffFrom = offAct ?? today;
   return {
-    ...empty, active: true, activation: latest.entry, actDay: latest.day, firstDay, firstWeek,
+    ...empty, active: true, activation: latest.entry, actDay: latest.day, firstDay, firstWeek, penaltyOffFrom,
     dayActive: Boolean(curDay), weekActive: Boolean(curWeek), weekRulesFrom: curWeek?.weekFrom ?? null,
     nextWeekRules: nextWeekVersion(acts, today),
     bonusDays, bonusWeeks, dailyMissed, weeklyMissed, dayMissRules, weekMissRules, weeks, bonusGold,
@@ -2627,6 +2727,9 @@ function nextWeekVersion(acts, today) {
 // Поправка к переходному запасу развлечений для игрового дня.
 // Размер определяют правила того дня/недели, за которые она начислена, а не текущие.
 function planPenalty(plan, dayKey) {
+  if (plan.penaltyOffFrom && dayKey >= plan.penaltyOffFrom) {
+    return { daily: 0, weekly: 0, total: 0, dMiss: [], wMiss: [] };
+  }
   const prev = addDays(dayKey, -1);
   const dMiss = plan.dailyMissed.get(prev) ?? [];
   const wMiss = plan.weeklyMissed.get(dayKey) ?? [];
@@ -2949,7 +3052,7 @@ async function finishSession(pickId, questId) {
   }
   const today = gameDayKey(Date.now());
   if (d.startedDay !== today
-      && !confirm(`Подход начат ${fmtDay(d.startedDay)}, а сейчас уже ${fmtDay(today)}. Он будет засчитан за ${fmtDay(today)}. Подтвердить?`)) {
+      && !(await ask(`Подход начат ${fmtDay(d.startedDay)}, а сейчас уже ${fmtDay(today)}. Он будет засчитан за ${fmtDay(today)}. Подтвердить?`, { ok: 'Засчитать' }))) {
     return;
   }
   todayBusy = true;
@@ -3171,8 +3274,9 @@ function fmtWhen(t) {
 }
 
 // Почему нельзя начать/выполнить силовую сейчас (null — можно). ownPickId — своя карточка на сегодня.
+// 2.0: квесты с программой стартуют свободное занятие — ограничения группы к ним не применяются.
 function groupBlock(quest, now, ownPickId = null) {
-  if (!quest.group) return null;
+  if (!quest.group || quest.program) return null;
   const conf = STRENGTH_GROUPS[quest.group];
   const today = gameDayKey(now);
   if (today < conf.from) return null; // до запуска — прежние правила
@@ -3191,7 +3295,7 @@ function groupBlock(quest, now, ownPickId = null) {
 // Можно ли поставить карточку силового квеста на день (квота недели этого дня)
 function groupPlanBlock(questId, day, excludePickId = null, now = Date.now()) {
   const q = QUESTS.find(x => x.id === questId);
-  if (!q?.group) return null;
+  if (!q?.group || q.program) return null;
   const conf = STRENGTH_GROUPS[q.group];
   if (day < conf.from) return null;
   const wk = groupWeek(q.group, weekKeyOf(day), now);
@@ -3228,37 +3332,10 @@ async function startProgram(questId, pickId = null) {
     showMessage('Занятие уже идёт — продолжай с сохранёнными отметками');
     return true;
   }
-  if (!programActive(quest, today)) {
-    showMessage(`Наградный старт программы — с ${fmtDay(quest.legacy.until)}. Изучить её можно уже сейчас`);
-    return false;
-  }
-  if (questLeft(quest) <= 0) {
-    showMessage('Сегодня это занятие уже завершено');
-    return false;
-  }
+  // 2.0: новое занятие по программе — свободная тренировка с её составом. Квота недели и отдых старого
+  // квеста не мешают записать выполненное; одно завершение — одна запись занятия, без отдельного квеста.
   const todayPick = picksForDay(today).find(p => p.ref.kind === 'quest' && p.ref.questId === questId);
-  const own = pickId ?? todayPick?.pickId ?? null;
-  const block = groupBlock(quest, now, own);
-  if (block) {
-    showMessage(block);
-    return false;
-  }
-  const sessionId = crypto.randomUUID();
-  const payloads = [];
-  let pid = own;
-  if (!pid) {
-    pid = crypto.randomUUID();
-    payloads.push({ op: 'pick-add', pickId: pid, day: today, ref: { kind: 'quest', questId } });
-  }
-  payloads.push({ op: 'session-start', sessionId, questId, pickId: pid, day: today, prog: programSnapshot(pr) });
-  ui.open[`today:${pid}`] = true;
-  ui.open[`cat:${questId}`] = true;
-  saveUi();
-  progBusy = true;
-  const ok = await writePlanEvents(payloads, 'Занятие начато. Отметки подходов сохраняются сразу');
-  progBusy = false;
-  render();
-  return ok;
+  return startWorkout({ src: 'program', ref: quest.program, pickId: pickId ?? todayPick?.pickId ?? undefined });
 }
 
 // Отметка пункта: выполнено + необязательные повторы/вес/вариант. Одно добавляемое событие.
@@ -3361,7 +3438,7 @@ async function closeEmptyProgram(sessionId) {
     showMessage('Подходы уже отмечены — заверши занятие частично');
     return;
   }
-  if (!confirm('Закрыть занятие без результата? Награды не будет, место на неделе освободится.')) return;
+  if (!(await ask('Закрыть занятие без результата? Награды не будет, место на неделе освободится.', { ok: 'Закрыть' }))) return;
   const payloads = [{ op: 'session-close', sessionId, reason: 'empty' }];
   if (s.pickId && allPicks().some(p => p.pickId === s.pickId)) payloads.push({ op: 'pick-remove', pickId: s.pickId });
   await writePlanEvents(payloads, 'Занятие закрыто без результата. Место на неделе свободно');
@@ -3376,6 +3453,7 @@ async function closeStaleSessions() {
   try {
     absorbDisk();
     const today = gameDayKey(Date.now());
+    await closeStaleWorkouts(today);
     const stale = [...getSessions().values()].filter(s => s.status === 'open' && s.day < today);
     if (!stale.length) return;
     const entries = stale.map(s => (progReward(s.prog, s.doneW).xp > 0
@@ -3399,6 +3477,26 @@ async function closeStaleSessions() {
   } finally {
     closingStale = false;
   }
+}
+
+// Занятия 2.0 прошлого игрового дня: подходы остаются за днём начала. Через GROWTH_RULES.workoutStaleHours
+// после последнего действия занятие завершается по подтверждённым подходам; пустое закрывается без записи.
+// Итог ровно один: в проекции побеждает самое раннее завершение (в том числе с другой вкладки или устройства).
+async function closeStaleWorkouts(today) {
+  const now = Date.now();
+  const T = getState().training;
+  const stale = T.open.filter(w => w.day < today && now - Math.max(w.lastTs, w.lastSetTs) > GROWTH_RULES.workoutStaleHours * 3600 * 1000);
+  if (!stale.length) return;
+  const payloads = stale.map(w => ({ k: w.setCount ? 'wo-finish' : 'wo-discard', woId: w.id, auto: true }));
+  const before = getState();
+  const saved = await writeActs(payloads, { quiet: true });
+  if (!saved) return;
+  const done = stale.filter(w => w.setCount);
+  if (done.length) {
+    const notes = celebrate(before, getState());
+    showMessage(done.map(w => `Занятие ${fmtDay(w.day)} сохранено по подтверждённым подходам: ${w.setCount} ${plural(w.setCount, PODHOD)}`).concat(notes).join(' · '));
+  }
+  render();
 }
 
 // ===== Перенос и удаление карточек силовых =====
@@ -3705,53 +3803,6 @@ function renderProgramPickCard(pick, ctx) {
     </article>`;
 }
 
-// Блок силовых в «Сегодня»: места и объём недели, отдых, запланированные даты и их перенос
-function renderStrengthPanel(plan, today, now) {
-  const g = 'strength-session';
-  const conf = STRENGTH_GROUPS[g];
-  const home = QUESTS.find(q => q.group === g && q.program);
-  if (!home) return '';
-  const nextAt = groupNextAt(g);
-  const wk = today >= conf.from ? groupWeek(g, weekKeyOf(today), now) : null;
-  const volNeed = plan.weekRules?.weeklyVolume?.strength;
-  const weekKeys = [weekKeyOf(today), addDays(weekKeyOf(today), 7)];
-  const reserved = weekKeys.flatMap(w => (w >= weekKeyOf(conf.from) ? groupWeek(g, w, now).reserved : []));
-  const options = planDayOptions(home, today);
-  const dayLabel = d => fmtDay(d, { weekday: 'short', day: 'numeric', month: 'short' });
-  const prefNames = conf.preferredDays.map(d => ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'][d]).join('/');
-  const select = (name, selected) => html`
-    <select name="${name}" data-fkey="strength:${name}">
-      ${options.map(o => html`<option value="${o.day}" ${o.day === selected ? 'selected' : ''}>${dayLabel(o.day)}${o.pref ? ' ★' : ''}</option>`)}
-    </select>`;
-  return html`
-    <section class="strength-box" aria-label="Силовые занятия">
-      <p class="strength-head"><b>Силовые</b>${wk
-        ? ` · занятия недели: ${wk.slots} из ${wk.max} (завершено ${wk.used}) · объём: ${fmtVol(wk.volume)}${volNeed ? ` из ${volNeed}` : ''}`
-        : ` · домашняя программа — с ${fmtDay(conf.from, { weekday: 'short', day: 'numeric', month: 'long' })}`}</p>
-      ${nextAt > now ? html`<p class="today-note">Отдых: следующая силовая — с ${fmtWhen(nextAt)}.</p>` : ''}
-      ${!wk ? html`<p class="today-note">${conf.maxPerWeek} занятия в неделю (дом и зал вместе), ориентир — ${prefNames}; четверг можно перенести на пятницу. Отдых — ${conf.restHours} ч после последнего подхода. Программу можно изучить в каталоге «Сила» и уже запланировать даты.</p>` : ''}
-      ${reserved.length ? html`
-        <ul class="strength-plan">
-          ${reserved.map(p => html`
-            <li data-reserved="${p.pickId}">
-              <span>${dayLabel(p.day)} — ${QUESTS.find(q => q.id === p.ref.questId)?.name ?? p.ref.questId}</span>
-              <span class="strength-ctl">
-                <label class="sr-only" for="mv-${p.pickId}">Новая дата</label>
-                <select id="mv-${p.pickId}" data-move-select="${p.pickId}" data-fkey="strength:mv:${p.pickId}">
-                  ${options.map(o => html`<option value="${o.day}" ${o.day === p.day ? 'selected' : ''}>${dayLabel(o.day)}${o.pref ? ' ★' : ''}</option>`)}
-                </select>
-                <button class="small-btn" data-move-pick="${p.pickId}">Перенести</button>
-                <button class="small-btn" data-pick-action="remove" data-pick-id="${p.pickId}">Убрать</button>
-              </span>
-            </li>`)}
-        </ul>` : ''}
-      <form class="strength-add" data-strength-plan>
-        <label>Запланировать домашнюю силовую ${select('day', options.find(o => o.pref && !reserved.some(p => p.day === o.day))?.day)}</label>
-        <button class="small-btn primary" type="submit">Запланировать</button>
-      </form>
-    </section>`;
-}
-
 // ===== Раздел «Задачи дня» =====
 function dirName(dir) {
   return PLAN.directions[dir] ?? dir;
@@ -3761,75 +3812,10 @@ function pickDir(pick, rules) {
   return pick.ref.kind === 'stage' ? 'work' : rules.questDirs[pick.ref.questId] ?? null;
 }
 
-// Незавершённые вчерашние карточки, которых нет сегодня
-function carryOverPicks(today) {
-  const yesterday = addDays(today, -1);
-  const doneQuests = new Set(questCompletions(yesterday).map(e => e.questId));
-  const todayKeys = new Set(picksForDay(today).map(p => refKey(p.ref)));
-  const projects = getProjects();
-  return picksForDay(yesterday).filter(p => {
-    if (todayKeys.has(refKey(p.ref))) return false;
-    if (sessionOfPick(p.pickId)) return false; // начатое вчера занятие закрыто своим днём
-    if (p.ref.kind === 'quest') return !doneQuests.has(p.ref.questId);
-    return !projects.get(p.ref.projectId)?.stages.get(p.ref.stageId)?.done;
-  });
-}
-
 function pickTitle(pick) {
   if (pick.ref.kind === 'quest') return QUESTS.find(q => q.id === pick.ref.questId)?.name ?? pick.ref.questId;
   const proj = getProjects().get(pick.ref.projectId);
   return `${proj?.name ?? '?'} › ${proj?.stages.get(pick.ref.stageId)?.name ?? '?'}`;
-}
-
-function renderTodayMinimums(plan, today, picks) {
-  const rules = plan.rules;
-  const done = plan.dirsByDay.get(today) ?? new Set();
-  const covered = new Set(picks.map(p => pickDir(p, rules)).filter(Boolean));
-  const required = requiredDaily(today, rules);
-  const dailyOn = plan.active && plan.dayActive;
-  const weekOn = plan.active && plan.weekActive;
-  const pen = plan.active ? planPenalty(plan, today) : { total: 0 };
-  const week = weekOn ? plan.weeks.get(weekKeyOf(today)) : null;
-  const daysLeft = 7 - (weekdayOf(today) + 6) % 7;
-  const wr = plan.weekRules ?? rules;
-  const nextWr = plan.nextWeekRules;
-  const weekDesc = r => [
-    ...Object.entries(r.weekly).map(([dir, n]) => `${dirName(dir).toLowerCase()} ${n} ${n > 1 ? 'разных дня' : 'день'}`),
-    ...Object.entries(r.weeklyVolume ?? {}).map(([dir, n]) => `${dirName(dir).toLowerCase()}: объём ${n}`),
-  ].join(', ');
-  const stLine = (dir, st) => st.kind === 'volume'
-    ? html`<li>${st.ok ? '✓' : '○'} ${dirName(dir)}: объём ${fmtVol(st.have)} из ${st.need}${st.ok ? '' : ` (дом — доля подходов, зал — 1), осталось дней в неделе: ${daysLeft}`}</li>`
-    : html`<li>${st.ok ? '✓' : '○'} ${dirName(dir)}: ${Math.min(st.have, st.need)}/${st.need} ${st.need > 1 ? 'дня' : 'день'}${st.ok ? '' : `, осталось дней в неделе: ${daysLeft}`}</li>`;
-  // Заметка об обновлении недельных правил: до начала новой версии и в её первую неделю
-  const hadOld = plan.acts?.some(a => !a.rules.weeklyVolume);
-  const changed = !hadOld ? null : nextWr?.rules.weeklyVolume ? nextWr
-    : weekOn && wr.weeklyVolume && plan.weekRulesFrom && today < addDays(plan.weekRulesFrom, 7) ? { rules: wr, weekFrom: plan.weekRulesFrom } : null;
-
-  const chip = (dir, ok, label) => html`<span class="min-chip ${ok ? 'ok' : covered.has(dir) ? 'planned' : ''}">${ok ? '✓' : covered.has(dir) ? '◐' : '○'} ${label}</span>`;
-  return html`
-    <div class="minimums">
-      ${!plan.active ? html`<p class="today-note">Правила плана ещё не активированы на этом устройстве.</p>` : ''}
-      ${plan.active && !dailyOn ? html`<p class="today-note">Обязательные минимумы начнутся: дневные — с ${fmtDay(plan.firstDay)}, недельные — с ${fmtDay(plan.firstWeek)}. Сегодня квесты дают обычные награды.</p>` : ''}
-      <div class="min-row">
-        <span class="min-label">${dailyOn ? 'Минимум дня:' : 'Ориентир дня:'}</span>
-        ${required.map(dir => chip(dir, done.has(dir), dirName(dir)))}
-      </div>
-      ${pen.total ? html`<p class="penalty-line">Вчера не выполнено: ${pen.dMiss.map(dirName).join(', ')}${pen.wMiss.length ? `${pen.dMiss.length ? '; ' : ''}за прошлую неделю: ${pen.wMiss.map(dirName).join(', ')}` : ''}. Сегодня переходный запас меньше на ${pen.total} мин.</p>` : ''}
-      <details class="info" data-details="plan-week" ${detailsAttr('plan-week')}>
-        <summary>Неделя${week ? ` · ${Object.values(week).filter(st => st.ok).length}/${Object.keys(week).length}` : ''}</summary>
-        ${weekOn ? html`
-          <ul>
-            ${Object.entries(week).map(([dir, st]) => stLine(dir, st))}
-          </ul>` : html`<p>Недельные минимумы начнутся с ${nextWr ? fmtDay(nextWr.weekFrom) : plan.firstWeek ? fmtDay(plan.firstWeek) : 'следующего понедельника'}.</p>`}
-        ${changed?.rules.weeklyVolume ? html`<p class="update-note"><b>Обновление правил недели</b> (с ${fmtDay(changed.weekFrom)}): прежнее «физическая активность в 2 разных дня» заменено на «силовая программа: объём 2». Домашняя тренировка даёт долю выполненных подходов, полное занятие в зале — 1. Прогулки, кардио и шаги дают свои награды, но силовой объём не закрывают. Дневные минимумы не меняются.</p>` : ''}
-        <ul>
-          <li>Бонус дня: +${rules.dayBonus} монет за все дневные направления (пн–пт — работа и чтение/обучение, сб–вс — чтение/обучение).</li>
-          <li>Бонус недели: +${wr.weekBonus} монет — ${weekDesc(wr)}.${nextWr && nextWr.rules !== wr ? ` С ${fmtDay(nextWr.weekFrom)}: ${weekDesc(nextWr.rules)}.` : ''}</li>
-          <li>Пропуск дневного направления: −${rules.dailyPenalty} мин переходного запаса на следующий день (не больше ${rules.dailyPenaltyMax}); недельного — одна поправка −${wr.weeklyPenalty} мин в следующий понедельник за каждое направление (не больше ${wr.weeklyPenaltyMax}); всего не больше ${rules.totalPenaltyMax} мин. HP, золото и купленные минуты не меняются.</li>
-          <li>◐ — направление есть в плане, ✓ — выполнено. Выполнение без плана тоже засчитывается.</li>
-        </ul>
-      </details>
-    </div>`;
 }
 
 function renderPickCard(pick, ctx) {
@@ -3837,7 +3823,10 @@ function renderPickCard(pick, ctx) {
   const isStage = pick.ref.kind === 'stage';
   const questId = isStage ? WORK_QUEST : pick.ref.questId;
   const quest = QUESTS.find(q => q.id === questId);
-  if (quest.program && (programActive(quest, today) || sessionOfPick(pick.pickId))) return renderProgramPickCard(pick, ctx);
+  if (quest.program) {
+    // Занятие старого формата, начатое до 2.0, — прежняя карточка; иначе — свободное занятие по программе
+    return sessionOfPick(pick.pickId) ? renderProgramPickCard(pick, ctx) : renderWorkoutPickCard(pick, quest, ctx);
+  }
   const key = `today:${pick.pickId}`;
   const reward = questReward(quest, today);
   const stat = STATS.find(s => s.id === quest.stat);
@@ -3925,6 +3914,8 @@ function renderPickCard(pick, ctx) {
     </article>`;
 }
 
+// План дня (второстепенный раздел): только карточки, выбранные игроком. Обязательных минимумов,
+// бонусов за них и предложения разбирать вчерашнее нет. Выполненное без плана тоже засчитывается.
 function renderToday() {
   const now = Date.now();
   const today = gameDayKey(now);
@@ -3934,12 +3925,6 @@ function renderToday() {
   const picks = picksForDay(today);
   const draft = activeDraft();
   const comps = questCompletions(today);
-  const carry = carryOverPicks(today);
-  const required = requiredDaily(today, rules);
-  const doneDirs = plan.dirsByDay.get(today) ?? new Set();
-  const minDone = required.filter(d => doneDirs.has(d)).length;
-  const covered = new Set(picks.map(p => pickDir(p, rules)).filter(Boolean));
-  const missingDirs = required.filter(d => !doneDirs.has(d) && !covered.has(d));
 
   // Выполнения сегодня, не представленные карточками
   const pickedQuests = new Set(picks.filter(p => p.ref.kind === 'quest').map(p => p.ref.questId));
@@ -3950,24 +3935,15 @@ function renderToday() {
   setHtml('today', html`
     <h3 class="fold-title"><button class="fold-head" data-fold="tasks" aria-expanded="true" aria-controls="fold-body-tasks">
       <span class="fold-arrow" aria-hidden="true"></span>
-      <span class="fold-name">Задачи дня</span>
-      <span class="fold-sum">Выполнено: ${comps.length} · минимум ${minDone === required.length ? '✓' : `${minDone}/${required.length}`}</span>
+      <span class="fold-name">План дня и квесты</span>
+      <span class="fold-sum">в плане: ${picks.length} · квестов выполнено: ${comps.length}</span>
     </button></h3>
     <div class="fold-body" id="fold-body-tasks">
-      ${renderTodayMinimums(plan, today, picks)}
-      ${renderStrengthPanel(plan, today, now)}
-      ${carry.length ? html`
-        <div class="carry">
-          <p class="today-note">Вчера не завершено: ${carry.length}. Перенести на сегодня?</p>
-          ${carry.map(p => html`<div class="carry-row"><span>${pickTitle(p)}</span>
-            <button class="link-btn" data-carry='${p.pickId}'>Перенести</button></div>`)}
-          ${carry.length > 1 ? html`<button class="link-btn" data-carry-all>Перенести все</button>` : ''}
-        </div>` : ''}
-      ${picks.length ? picks.map(p => renderPickCard(p, { draft, today, rules })) : html`
-        <p class="today-note">План на сегодня пуст.${missingDirs.length ? ` Не хватает: ${missingDirs.map(dirName).join(', ')}.` : ''}</p>`}
+      <p class="today-note">Карточки появляются только по твоему выбору: рабочий фокус, чтение, тренировки, этапы задач. Запланированное не превращается в долг.</p>
+      ${picks.length ? picks.map(p => renderPickCard(p, { draft, today, rules })) : html`<p class="today-note">В плане на сегодня ничего нет.</p>`}
       ${extra.length ? html`
         <div class="extra-done">
-          <p class="today-note">Выполнено вне плана:</p>
+          <p class="today-note">Квесты, выполненные вне плана:</p>
           <ul>${extra.map(e => html`<li>✓ ${e.payload?.names?.project ? `${e.payload.names.project} › ${e.payload.names.stage}` : (QUESTS.find(q => q.id === e.questId)?.name ?? e.questId)}</li>`)}</ul>
         </div>` : ''}
       <div class="today-actions">
@@ -3993,23 +3969,6 @@ document.getElementById('today').addEventListener('click', (e) => {
     }
     return;
   }
-  const carry = e.target.closest('[data-carry]');
-  if (carry) {
-    const today = gameDayKey(Date.now());
-    const p = carryOverPicks(today).find(x => x.pickId === carry.dataset.carry);
-    if (p && p.ref.kind === 'quest' && QUESTS.find(q => q.id === p.ref.questId)?.group) movePick(p.pickId, today);
-    else if (p) addPick(p.ref);
-    return;
-  }
-  if (e.target.closest('[data-carry-all]')) {
-    const today = gameDayKey(Date.now());
-    const all = carryOverPicks(today);
-    const isGroup = p => p.ref.kind === 'quest' && QUESTS.find(q => q.id === p.ref.questId)?.group;
-    const list = all.filter(p => !isGroup(p));
-    all.filter(isGroup).forEach(p => movePick(p.pickId, today)); // силовые — переносом с проверкой квоты
-    if (list.length) writePlanEvents(list.map(p => ({ op: 'pick-add', pickId: crypto.randomUUID(), day: today, ref: p.ref })), `Перенесено: ${list.length}`);
-    return;
-  }
   if (e.target.closest('[data-go-catalog]')) {
     ui.screen = 'quests';
     saveUi();
@@ -4024,6 +3983,8 @@ setInterval(() => {
     todayError = null;
     render();
     closeStaleSessions();
+  } else if (getState().training.open.some(w => w.day < todayDateShown)) {
+    closeStaleSessions(); // занятие прошлого дня: закроется через workoutStaleHours после последнего действия
   }
 }, 30 * 1000);
 
@@ -4223,7 +4184,7 @@ async function projectAction(action, projectId, stageId) {
     case 'toggle': await setStageDone(projectId, stageId, !st.done); return;
     case 'remove':
       if (st.done) return; // завершённый этап: сначала вернуть в работу
-      if (!confirm(`Удалить этап «${st.name}»? Уже выполненные подходы останутся в истории.`)) return;
+      if (!(await ask(`Удалить этап «${st.name}»? Уже выполненные подходы останутся в истории.`, { ok: 'Удалить', danger: true }))) return;
       await writePlanEvent({ op: 'stage-remove', projectId, stageId }, 'Этап удалён');
       return;
     case 'copy': {
@@ -4232,7 +4193,7 @@ async function projectAction(action, projectId, stageId) {
       return;
     }
     case 'archive':
-      if (!confirm(`Перенести «${proj.name}» в архив? История подходов сохранится, карточки этапов уйдут из плана.`)) return;
+      if (!(await ask(`Перенести «${proj.name}» в архив? История подходов сохранится, карточки этапов уйдут из плана.`, { ok: 'В архив' }))) return;
       await writePlanEvent({ op: 'project-archive', projectId, archived: true }, 'Задача в архиве');
       return;
     case 'restore':
@@ -4478,6 +4439,4 @@ document.addEventListener('change', (e) => {
 
 window.addEventListener('online', sync);
 
-render();
-renderAuth();
-ensureActivation();
+// Запуск — в main.js, после загрузки всех модулей

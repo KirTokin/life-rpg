@@ -1,0 +1,313 @@
+{
+ "version": 9,
+ "ownerId": null,
+ "log": [
+  {
+   "id": "q-gym",
+   "type": "quest",
+   "questId": "gym",
+   "stat": "strength",
+   "xp": 60,
+   "gold": 30,
+   "ts": 1794319200000,
+   "synced": true
+  },
+  {
+   "id": "q-read",
+   "type": "quest",
+   "questId": "read",
+   "stat": "intellect",
+   "xp": 20,
+   "gold": 10,
+   "ts": 1794412800000,
+   "synced": true
+  },
+  {
+   "id": "q-del",
+   "type": "quest",
+   "questId": "sleep",
+   "stat": "discipline",
+   "xp": 10,
+   "gold": 5,
+   "ts": 1794452400000,
+   "deleted": true,
+   "synced": true
+  },
+  {
+   "id": "p-treat",
+   "type": "purchase",
+   "rewardId": "treat",
+   "cost": 50,
+   "ts": 1794495600000,
+   "synced": true
+  },
+  {
+   "id": "p-min",
+   "type": "purchase",
+   "rewardId": "leisure-30",
+   "cost": 10,
+   "minutes": 30,
+   "ts": 1794927600000,
+   "synced": true
+  },
+  {
+   "id": "c-1",
+   "type": "care",
+   "taskId": "teeth-am",
+   "ts": 1794884400000,
+   "synced": true
+  },
+  {
+   "id": "l-1",
+   "type": "leisure",
+   "start": 1794934800000,
+   "end": 1794940200000,
+   "category": "games",
+   "ts": 1794940200000,
+   "synced": true
+  },
+  {
+   "id": "a-rv2",
+   "type": "plan",
+   "payload": {
+    "op": "activate",
+    "rv": 2,
+    "v": 1
+   },
+   "ts": 1794805200000,
+   "synced": true
+  },
+  {
+   "id": "pk-1",
+   "type": "plan",
+   "payload": {
+    "op": "pick-add",
+    "pickId": "pick-1",
+    "day": "2026-11-23",
+    "ref": {
+     "kind": "quest",
+     "questId": "home-str"
+    },
+    "v": 1
+   },
+   "ts": 1795406400000,
+   "synced": true
+  },
+  {
+   "id": "ss-1",
+   "type": "plan",
+   "payload": {
+    "op": "session-start",
+    "sessionId": "sess-1",
+    "questId": "home-str",
+    "pickId": "pick-1",
+    "day": "2026-11-23",
+    "prog": {
+     "id": "home-strength-v1",
+     "version": 1,
+     "xp": 40,
+     "gold": 20,
+     "items": [
+      {
+       "id": "prep",
+       "w": 0
+      },
+      {
+       "id": "squat-1",
+       "w": 1
+      },
+      {
+       "id": "squat-2",
+       "w": 1
+      },
+      {
+       "id": "push-1",
+       "w": 1
+      },
+      {
+       "id": "push-2",
+       "w": 1
+      },
+      {
+       "id": "row-1",
+       "w": 1
+      },
+      {
+       "id": "row-2",
+       "w": 1
+      },
+      {
+       "id": "bridge-1",
+       "w": 1
+      },
+      {
+       "id": "bridge-2",
+       "w": 1
+      },
+      {
+       "id": "bird-dog-1",
+       "w": 1
+      },
+      {
+       "id": "bird-dog-2",
+       "w": 1
+      }
+     ]
+    },
+    "v": 1
+   },
+   "ts": 1795438800000,
+   "synced": true
+  },
+  {
+   "id": "m-1",
+   "type": "plan",
+   "payload": {
+    "op": "session-mark",
+    "sessionId": "sess-1",
+    "itemId": "prep",
+    "v": 1,
+    "done": true
+   },
+   "ts": 1795439160000,
+   "synced": true
+  },
+  {
+   "id": "m-2",
+   "type": "plan",
+   "payload": {
+    "op": "session-mark",
+    "sessionId": "sess-1",
+    "itemId": "ex:push",
+    "v": 1,
+    "done": false,
+    "variant": "От стены"
+   },
+   "ts": 1795439220000,
+   "synced": true
+  },
+  {
+   "id": "m-3",
+   "type": "plan",
+   "payload": {
+    "op": "session-mark",
+    "sessionId": "sess-1",
+    "itemId": "push-1",
+    "v": 1,
+    "done": true,
+    "reps": 10
+   },
+   "ts": 1795439280000,
+   "synced": true
+  },
+  {
+   "id": "m-4",
+   "type": "plan",
+   "payload": {
+    "op": "session-mark",
+    "sessionId": "sess-1",
+    "itemId": "push-2",
+    "v": 1,
+    "done": true,
+    "reps": 9
+   },
+   "ts": 1795439340000,
+   "synced": true
+  },
+  {
+   "id": "m-5",
+   "type": "plan",
+   "payload": {
+    "op": "session-mark",
+    "sessionId": "sess-1",
+    "itemId": "squat-1",
+    "v": 1,
+    "done": true,
+    "reps": 12
+   },
+   "ts": 1795439400000,
+   "synced": true
+  },
+  {
+   "id": "m-6",
+   "type": "plan",
+   "payload": {
+    "op": "session-mark",
+    "sessionId": "sess-1",
+    "itemId": "squat-2",
+    "v": 1,
+    "done": true,
+    "reps": 12
+   },
+   "ts": 1795439460000,
+   "synced": true
+  },
+  {
+   "id": "m-7",
+   "type": "plan",
+   "payload": {
+    "op": "session-mark",
+    "sessionId": "sess-1",
+    "itemId": "ex:row",
+    "v": 1,
+    "done": false,
+    "variant": "Опора рукой на бедро, разножка"
+   },
+   "ts": 1795439520000,
+   "synced": true
+  },
+  {
+   "id": "m-8",
+   "type": "plan",
+   "payload": {
+    "op": "session-mark",
+    "sessionId": "sess-1",
+    "itemId": "row-1",
+    "v": 1,
+    "done": true,
+    "reps": 10,
+    "reps2": 9,
+    "kg": 6
+   },
+   "ts": 1795439580000,
+   "synced": true
+  },
+  {
+   "id": "q-prog",
+   "type": "quest",
+   "questId": "home-str",
+   "stat": "strength",
+   "xp": 20,
+   "gold": 10,
+   "ts": 1795440300000,
+   "payload": {
+    "gameDay": "2026-11-23",
+    "rv": 2,
+    "sessionId": "sess-1",
+    "pickId": "pick-1",
+    "prog": {
+     "id": "home-strength-v1",
+     "done": 5,
+     "total": 10,
+     "last": 1795439580000,
+     "items": [
+      "push-1",
+      "push-2",
+      "squat-1",
+      "squat-2",
+      "row-1"
+     ]
+    }
+   },
+   "synced": true
+  },
+  {
+   "id": "cl-1",
+   "type": "claim",
+   "achievementId": "first-quest",
+   "gold": 20,
+   "ts": 1794319500000,
+   "synced": true
+  }
+ ]
+}
