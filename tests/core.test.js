@@ -214,3 +214,65 @@ test('поздние игры: окно 22:00–04:00, отсутствие за
   assert.equal(st.prev.data, 0);
   assert.equal(st.avg, null);
 });
+
+// ----- Квесты-цели, дни развития, достижения -----
+const noProjects = () => new Map();
+function goalsOf(log, projects = noProjects()) {
+  const T = core.computeTraining(log);
+  const B = core.computeBooks(log);
+  const stages = core.stageDoneInfo(log);
+  const Q = core.computeQuests(log, T, B, projects, stages);
+  const D = core.computeDays(log, T, B, projects, stages);
+  return { T, B, Q, D, F: core.computeFeats(T, B, Q, D, projects, stages) };
+}
+
+test('цель «до стр. 320»: 318 → 320 выполнено, исправление на 319 снимает выполнение', () => {
+  const base = [act(T0, { k: 'book-add', bookId: 'b', title: 'Том', pages: 800, start: 146 }),
+    act(T0 + 1, { k: 'quest-add', questId: 'g', type: 'read', name: 'до 320', bookId: 'b', target: 320, startPage: 146 }),
+    act(T0 + 2, { k: 'read', readId: 'r1', bookId: 'b', to: 318, mode: 'progress', day: '2026-12-01' }),
+    act(T0 + 3, { k: 'read', readId: 'r2', bookId: 'b', to: 320, mode: 'progress', day: '2026-12-01' })];
+  let { Q } = goalsOf(base);
+  assert.equal(Q.get('g').done, true);
+  assert.equal(Q.get('g').source.read, 'r2');
+  ({ Q } = goalsOf([...base, act(T0 + 4, { k: 'read-fix', readId: 'r2', to: 319 })]));
+  assert.equal(Q.get('g').done, false);
+  assert.equal(Q.get('g').progress, '319 / 320, осталось 1');
+});
+
+test('цель «3 × 8»: 8/8/7 даёт 2 из 3; одиночные подходы разных дней не складываются; другой вариант отдельно', () => {
+  const goal = act(T0, { k: 'quest-add', questId: 'g', type: 'skill', name: '3x8', exId: 'pushup', varId: 'wall', n: 3, m: 8 });
+  let { Q } = goalsOf([goal, ...workout('2026-12-01', T0, 'a', [8, 8, 7]),
+    ...workout('2026-12-02', T0 + 24 * H, 'b', [8]), ...workout('2026-12-03', T0 + 48 * H, 'c', [8]),
+    ...workout('2026-12-04', T0 + 72 * H, 'd', [9, 9, 9], { varId: 'high' })]);
+  assert.equal(Q.get('g').done, false);
+  assert.match(Q.get('g').progress, /^2 из 3 подходов по восемь/);
+  ({ Q } = goalsOf([goal, ...workout('2026-12-01', T0, 'a', [8, 8, 7]), ...workout('2026-12-02', T0 + 24 * H, 'e', [8, 8, 8])]));
+  assert.equal(Q.get('g').done, true);
+  assert.equal(Q.get('g').source.wo, 'e');
+});
+
+test('день развития: чтение и тренировка — один день; план и уход день не засчитывают; старый силовой квест не удваивается', () => {
+  const log = [act(T0, { k: 'book-add', bookId: 'b', title: 'Том', pages: 800, start: 146 }),
+    act(T0 + 1, { k: 'read', readId: 'r', bookId: 'b', to: 164, mode: 'progress', day: '2026-12-01' }),
+    ...workout('2026-12-01', T0 + 2 * H, 'w', [8, 8]),
+    { id: 'care', type: 'care', taskId: 'teeth-am', ts: T0 + 24 * H },
+    { id: 'pk', type: 'plan', ts: T0 + 24 * H, payload: { op: 'pick-add', pickId: 'p', day: '2026-12-02', ref: { kind: 'workout', slot: 's' }, v: 1 } },
+    { id: 'gym', type: 'quest', questId: 'gym', stat: 'strength', xp: 60, gold: 30, ts: T0 + 48 * H, payload: { gameDay: '2026-12-03' } }];
+  const { D, B } = goalsOf(log);
+  assert.equal(D.get('2026-12-01').dev, true);
+  same(core.dayLines(D.get('2026-12-01'), B).map(l => l.text), ['18 страниц «Том»', '1 упражнение, 2 подхода']);
+  assert.equal(D.get('2026-12-02')?.dev ?? false, false);
+  assert.equal(D.get('2026-12-03').workouts.length, 1);
+  assert.equal(D.get('2026-12-03').actions.length, 0);
+});
+
+test('достижения: четыре тренировки в календарном месяце, без двойного счёта завершений', () => {
+  const log = [];
+  for (let i = 0; i < 4; i++) log.push(...workout(`2026-12-0${i + 1}`, T0 + i * 24 * H, `w${i}`, [5]));
+  log.push(act(T0 + 5 * H, { k: 'wo-finish', woId: 'w0' }));
+  const { F } = goalsOf(log);
+  const f = F.find(x => x.id === 'workouts-month-4');
+  assert.equal(f.unlocked, true);
+  assert.equal(f.day, '2026-12-04');
+  assert.equal(F.find(x => x.id === 'first-workout').source.wo, 'w0');
+});

@@ -90,6 +90,106 @@ function goHero(anchor) {
   else window.scrollTo(0, 0);
 }
 
+// Выбор одного варианта в диалоге страницы. Promise<значение | null>.
+function chooseOne(text, options) {
+  return new Promise(resolve => {
+    const box = document.getElementById('dlg');
+    const actions = box.querySelector('.dlg-actions');
+    const saved = [...actions.childNodes];
+    document.getElementById('dlg-text').textContent = text;
+    actions.replaceChildren();
+    actions.classList.add('column');
+    const done = (v) => {
+      box.hidden = true;
+      actions.classList.remove('column');
+      actions.replaceChildren(...saved);
+      box.onkeydown = null;
+      resolve(v);
+    };
+    for (const o of options) {
+      const b = document.createElement('button');
+      b.className = `btn ${o.primary ? 'primary' : ''}`;
+      b.textContent = o.label;
+      b.onclick = () => done(o.value);
+      actions.append(b);
+    }
+    const c = document.createElement('button');
+    c.className = 'btn';
+    c.textContent = 'Отмена';
+    c.onclick = () => done(null);
+    actions.append(c);
+    box.onkeydown = (e) => { if (e.key === 'Escape') done(null); };
+    box.hidden = false;
+    actions.querySelector('button')?.focus();
+  });
+}
+
+// ===== План дня: пункты и их состояние =====
+// Пункт закрывается фактом: тренировка — завершённым занятием, связанным с пунктом (pickId); книга — чтением
+// этой книги в тот день; цель — продвижением цели в тот день; этап — его завершением; шаблон — выполнением квеста.
+function isWorkoutPick(p) {
+  return p.ref.kind === 'workout' || (p.ref.kind === 'quest' && QUESTS.find(q => q.id === p.ref.questId)?.program);
+}
+
+function pickState(p, v, day) {
+  const T = v.training;
+  const d = v.days.get(day);
+  if (isWorkoutPick(p)) {
+    const linked = T.list.filter(w => w.pickId === p.pickId);
+    const done = linked.find(w => w.status === 'done');
+    const open = linked.find(w => w.status === 'open');
+    return { done: Boolean(done), open, wo: done, text: done ? `Сделано: ${workoutSummary(T, done.id)?.main?.text ?? ''}` : open ? 'Занятие идёт' : 'Можно начать в любой момент' };
+  }
+  if (p.ref.kind === 'book') {
+    const x = d?.reading.get(p.ref.bookId);
+    const b = v.books.books.get(p.ref.bookId);
+    return { done: Boolean(x && x.unique + x.reread > 0), text: x ? `Сегодня +${x.unique} ${plural(x.unique, PAGE_FORMS)}` : b ? `Закладка: с. ${b.position} из ${b.pages}` : 'Книга не найдена', readId: x?.lastReadId };
+  }
+  if (p.ref.kind === 'goal') {
+    const q = v.questGoals.get(p.ref.goalId);
+    if (!q) return { done: false, text: 'Цель не найдена' };
+    let done = false;
+    if (q.type === 'read') { const x = d?.reading.get(q.bookId); done = Boolean(x && x.unique > 0); }
+    else if (q.type === 'skill') done = T.done.some(w => w.day === day && w.itemList.some(it => it.exId === q.exId && it.varId === q.varId && it.active.length));
+    else done = Boolean(d?.stages.some(st => st.projectId === q.projectId));
+    return { done, text: q.done ? `Цель выполнена · ${q.progress}` : `${q.progress}${q.next ? ` · дальше: ${q.next}` : ''}` };
+  }
+  if (p.ref.kind === 'stage') {
+    const st = v.projects.get(p.ref.projectId)?.stages.get(p.ref.stageId);
+    return { done: Boolean(st?.done), text: st?.done ? 'Этап готов' : 'Этап в работе' };
+  }
+  const n = (d?.actions ?? []).filter(a => a.questId === p.ref.questId).length;
+  return { done: n > 0, text: n ? 'Выполнено' : '' };
+}
+
+// Пункты-тренировки дня без связанного занятия (ни идущего, ни завершённого)
+function freeWorkoutPicks(v, day) {
+  return picksForDay(day).filter(p => isWorkoutPick(p) && !v.training.list.some(w => w.pickId === p.pickId && (w.status === 'open' || w.status === 'done')));
+}
+
+function pickLabel(p, v) {
+  if (p.ref.kind === 'workout') return 'Тренировка';
+  if (p.ref.kind === 'book') return `Чтение: «${v.books.books.get(p.ref.bookId)?.title ?? 'книга'}»`;
+  if (p.ref.kind === 'goal') return `Цель: ${v.questGoals.get(p.ref.goalId)?.name ?? '—'}`;
+  if (p.ref.kind === 'stage') {
+    const proj = v.projects.get(p.ref.projectId);
+    return `Этап: ${proj?.stages.get(p.ref.stageId)?.name ?? '—'}`;
+  }
+  const q = QUESTS.find(x => x.id === p.ref.questId);
+  return q?.program ? (WORKOUT_PROGRAMS[q.program]?.name ?? q.name) : (q?.name ?? p.ref.questId);
+}
+
+async function addPlanItem(ref) {
+  const day = todayKey();
+  if (ref.kind === 'workout') ref = { kind: 'workout', slot: crypto.randomUUID().slice(0, 12) };
+  if (picksForDay(day).some(p => refKey(p.ref) === refKey(ref))) {
+    showMessage('Это уже в плане на сегодня');
+    return;
+  }
+  S.planAdd = false;
+  await writePlanEvent({ op: 'pick-add', pickId: crypto.randomUUID(), day, ref }, 'Добавлено в план на сегодня. Это намерение, не обязательство');
+}
+
 // ===== Занятия: запуск =====
 function newItem(exId, varId, extra = {}) {
   return { itemId: crypto.randomUUID(), exId, varId, ...extra };
@@ -147,6 +247,17 @@ async function startWorkout({ src, ref, pickId, items: given } = {}) {
     items = t.items.map(i => newItem(i.exId, i.varId, { ...(i.sets ? { sets: i.sets } : {}), target: itemTarget(T, i.exId, i.varId) }));
   }
   items = items.map(i => (i.target === undefined ? (({ target, ...rest }) => rest)(i) : i));
+  // Связь с пунктом плана: один свободный пункт-тренировка — связать; несколько — спросить, какой закрыть
+  if (!pickId) {
+    const free = freeWorkoutPicks(v, todayKey());
+    if (free.length === 1) pickId = free[0].pickId;
+    else if (free.length > 1) {
+      const choice = await chooseOne('В плане несколько тренировок. Какой пункт закрыть этим занятием?',
+        [...free.map((p, i) => ({ label: `${pickLabel(p, v)} №${i + 1}`, value: p.pickId, primary: i === 0 })), { label: 'Ни один — отдельное занятие', value: '-' }]);
+      if (choice === null) return false;
+      if (choice !== '-') pickId = choice;
+    }
+  }
   const woId = crypto.randomUUID();
   const payload = { k: 'wo-start', woId, day: todayKey(), src, items };
   if (ref && src !== 'free') payload.ref = ref;
@@ -574,10 +685,8 @@ function hintCandidates(v) {
   const B = v.books;
   const out = [];
   const workouts = T.done.length + T.legacy.length;
-  // Первая книга и первая тренировка уже предложены карточками «Сегодня» — подсказки их не дублируют
-  if (workouts >= 2 && !v.goals['workouts-week']) out.push({ id: 'goal', text: 'Можно задать свою цель недели — например, две тренировки. Игра покажет прогресс, пропуск долгом не станет.', go: 'Задать цель', action: 'goals' });
-  const hasLeisure = save.log.some(e => !e.deleted && e.type === 'leisure');
-  if (hasLeisure && !v.habits.size) out.push({ id: 'habit', text: 'Выбери ориентир для отдыха — например, минуты поздних игр по будням. Игра покажет динамику без оценок.', go: 'Выбрать ориентир', action: 'habits' });
+  // Первая книга и первая тренировка уже предложены «Сегодня»; подсказки их не дублируют
+  // Создание первой цели предложено кнопкой «Сегодня» — подсказка его не дублирует
   if (workouts >= 3 && S.photos.loaded && !S.photos.list.length) out.push({ id: 'photo', text: 'Для личной фотохронологии можно добавить снимок. Он хранится только на этом устройстве.', go: 'Добавить фото', action: 'photos' });
   let lastExport = 0;
   try { lastExport = Number(localStorage.getItem(LAST_EXPORT_KEY)) || 0; } catch (e) { /* нет доступа */ }
@@ -600,6 +709,7 @@ function workoutTitle(T, w) {
   return w.itemList.filter(it => it.active.length).map(it => it.def.name.toLowerCase()).slice(0, 3).join(', ');
 }
 
+// «Сегодня»: что можно сделать сейчас и что уже сделано. Часов, бюджета времени и обязательного минимума нет.
 function renderNow(view) {
   const T = view.training;
   const B = view.books;
@@ -608,51 +718,27 @@ function renderNow(view) {
   const book = B.selected ? B.books.get(B.selected) : null;
   const openW = [...T.open].sort((a, b) => b.startTs - a.startTs);
   const lastW = lastWorkoutOf(T);
-  // Занятие старой программы — прошлый состав для возвращения, с датой результата
   const legacyLast = T.legacy[T.legacy.length - 1];
   const lastLegacy = !lastW && legacyLast ? { day: legacyLast.day, ref: Object.keys(WORKOUT_PROGRAMS)[0] } : null;
   const lastTs = lastActivityTs(save.log);
   const paused = lastTs > 0 && t - lastTs > GROWTH_RULES.pauseDays * DAY_MS;
-  const goals = view.goals;
-  const wk = weekGrid(cWeekKey(today), T, B, today);
   const hint = activeHint(view);
-  const doneReads = B.byDay.get(today);
-  const doneWorkouts = T.done.filter(w => w.day === today);
-  const comps = questCompletions(today).length;
-  const care = careDoneCount();
-
-  const bookCard = book ? renderBookCard(book) : html`
-    <article class="now-card book empty">
-      <h3>Книжная полка</h3>
-      <p>Добавь книгу: название, число страниц издания и страницу, на которой ты сейчас.</p>
-      <div class="now-actions"><button class="btn primary" data-a="book-add">Добавить книгу</button>
-      ${B.list.length ? html`<button class="btn" data-a="shelf">Полка (${B.list.length})</button>` : ''}</div>
-    </article>`;
-
-  const lastText = lastW ? `${fmtDay(lastW.day)}: ${workoutTitle(T, lastW)}` : '';
-  const programs = Object.entries(WORKOUT_PROGRAMS);
-  const workoutCard = html`
-    <article class="now-card workout">
-      <h3>Тренировка</h3>
-      ${lastW ? html`<p class="muted">Прошлая — ${lastText}</p>` : html`<p>Выбери упражнения по силам сегодня. Каждый подход сохраняется сразу.</p>`}
-      <div class="now-actions">
-        <button class="btn primary" data-a="wo-free">${lastW || T.legacy.length ? 'Начать тренировку' : 'Собрать тренировку'}</button>
-        ${lastW ? html`<button class="btn" data-a="wo-repeat" data-wo="${lastW.id}">Повторить прошлую</button>` : ''}
-        ${programs.map(([id, pr]) => html`<button class="btn" data-a="wo-program" data-ref="${id}">Из программы</button>`)}
-        ${[...T.templates.values()].map(tp => html`<button class="btn" data-a="wo-tpl" data-ref="${tp.id}">${tp.name}</button>`)}
-      </div>
-    </article>`;
+  const goals = [...view.questGoals.values()].filter(q => q.status === 'active' && !q.done);
+  const stageGoal = goals.find(q => q.type === 'project' && q.nextStage);
+  const picks = picksForDay(today);
+  const wPicks = picks.filter(isWorkoutPick);
+  todayDateShown = today; // смена игрового дня отслеживается по этому значению (app.js)
+  document.getElementById('today-date').textContent = fmtDay(today, { weekday: 'long', day: 'numeric', month: 'long' });
 
   setHtml('now', html`
     ${paused ? html`
       <section class="now-card welcome" aria-label="Возвращение">
         <h3>С возвращением</h3>
-        <p>Последняя запись — ${fmtDay(cDayKey(lastTs), { day: 'numeric', month: 'long' })}. Пропущенные дни не стали долгом: закладки, рекорды, достижения, золото и покупки на месте.</p>
+        <p>Последняя запись — ${fmtDay(cDayKey(lastTs), { day: 'numeric', month: 'long' })}. Пропущенные дни не стали долгом: закладки, рекорды, цели и достижения на месте.</p>
         <div class="now-actions">
           ${book && !book.finished ? html`<button class="btn primary" data-a="focus-page" data-book="${book.id}">Продолжить «${book.title}» с с. ${book.position}</button>` : ''}
-          ${lastW ? html`<button class="btn ${book ? '' : 'primary'}" data-a="wo-repeat" data-wo="${lastW.id}">Взять прошлый состав тренировки (${fmtDay(lastW.day)})</button>`
-            : lastLegacy ? html`<button class="btn ${book ? '' : 'primary'}" data-a="wo-program" data-ref="${lastLegacy.ref}">Взять прошлый состав — программа (${fmtDay(lastLegacy.day)})</button>`
-            : html`<button class="btn" data-a="wo-free">Начать тренировку</button>`}
+          ${lastW ? html`<button class="btn ${book ? '' : 'primary'}" data-a="wo-repeat" data-wo="${lastW.id}">Прошлый состав тренировки (${fmtDay(lastW.day)})</button>`
+            : lastLegacy ? html`<button class="btn ${book ? '' : 'primary'}" data-a="wo-program" data-ref="${lastLegacy.ref}">Прошлый состав — программа (${fmtDay(lastLegacy.day)})</button>` : ''}
         </div>
       </section>` : ''}
     ${openW.map(w => html`
@@ -661,10 +747,40 @@ function renderNow(view) {
         <p>${fmtDay(w.day)}${w.day !== today ? ' — подходы засчитываются за день начала' : ''} · ${w.setCount} ${plural(w.setCount, PODHOD_FORMS)}${w.setCount ? ` · ${workoutTitle(T, w)}` : ''}</p>
         <div class="now-actions"><button class="btn primary" data-a="wo-open" data-wo="${w.id}">Продолжить</button></div>
       </article>`)}
-    ${bookCard}
-    ${openW.length ? '' : workoutCard}
-    ${goals['workouts-week'] || goals['reading-days-week'] ? html`
-      <p class="goal-line">${goals['workouts-week'] ? goalText(wk.workouts, goals['workouts-week']) : ''}${goals['workouts-week'] && goals['reading-days-week'] ? ' · ' : ''}${goals['reading-days-week'] ? `Дней с чтением: ${wk.readingDays} из ${goals['reading-days-week']}` : ''}</p>` : ''}
+    ${book ? renderBookCard(book) : ''}
+    <section class="quick" aria-label="Начать сейчас">
+      ${book ? '' : html`<button class="btn primary" data-a="book-add">Добавить книгу</button>`}
+      ${openW.length ? '' : html`<button class="btn ${book ? 'primary' : ''}" data-a="wo-quick">${wPicks.length ? 'Начать тренировку из плана' : 'Начать тренировку'}</button>`}
+      ${!openW.length && lastW ? html`<button class="btn" data-a="wo-repeat" data-wo="${lastW.id}">Повторить ${fmtDay(lastW.day)}</button>` : ''}
+      ${stageGoal ? html`<button class="btn" data-a="stage-done" data-project="${stageGoal.projectId}" data-stage="${stageGoal.nextStage.id}">Этап готов: ${stageGoal.nextStage.name}</button>` : ''}
+      ${view.questGoals.size ? '' : html`<button class="btn" data-a="goal-new">Создать свою цель</button>`}
+      ${B.list.length ? html`<button class="btn small" data-a="shelf">Книжная полка</button>` : ''}
+    </section>`);
+
+  // План: только выбранные игроком пункты; пустой план ничего не блокирует
+  const draft = activeDraft();
+  const rules = getPlan().rules;
+  setHtml('today', html`
+    ${picks.length ? picks.map(p => renderPlanCard(p, view, { draft, today, rules })) : html`<p class="muted">План пуст — можно делать что угодно и без него.</p>`}`);
+  setHtml('plan-add', S.planAdd ? renderPlanAdd(view, picks) : html`<button class="btn small" data-a="plan-add">+ Добавить в план</button>`);
+
+  const d = view.days.get(today);
+  const lines = dayLines(d, B);
+  const wk = cWeekKey(today);
+  setHtml('now-after', html`
+    <section class="for-me" aria-labelledby="for-me-title">
+      <h3 id="for-me-title">Сегодня для себя${d?.dev ? html`<span class="dev-mark">день развития ✓</span>` : ''}</h3>
+      ${lines.length ? html`<ul>${lines.map(l => html`<li>${lineLink(l)}</li>`)}</ul>` : html`<p class="muted">Пока нет записей.</p>`}
+      <div class="week-days" aria-label="Неделя">
+        ${Array.from({ length: 7 }, (_, i) => {
+          const day = cAddDays(wk, i);
+          const dd = view.days.get(day);
+          return html`<button class="${dd?.dev ? 'dev' : ''} ${day === today ? 'today' : ''} ${day > today ? 'future' : ''}" data-a="day" data-day="${day}" ${day > today ? 'disabled' : ''}
+            aria-label="${fmtDay(day, { weekday: 'long', day: 'numeric', month: 'long' })}: ${dd?.dev ? 'день развития' : 'нет развивающих записей'}">
+            <span>${['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'][i]}</span><span class="wd-mark">${dd?.dev ? '✓' : '·'}</span></button>`;
+        })}
+      </div>
+    </section>
     ${hint ? html`
       <aside class="hint" aria-label="Подсказка">
         <p>${hint.text}</p>
@@ -673,21 +789,78 @@ function renderNow(view) {
           <button class="btn small" data-a="hint-later" data-hint="${hint.id}">Позже</button>
           <button class="btn small" data-a="hint-off" data-hint="${hint.id}">Отключить</button>
         </div>
-      </aside>` : ''}
-    <section class="done-today" aria-label="Сделано сегодня">
-      <h3>Сделано сегодня</h3>
-      ${doneReads || doneWorkouts.length || comps || care ? html`<ul>
-        ${doneReads ? [...new Set(doneReads.reads.map(r => r.bookId))].map(bid => {
-          const rs = doneReads.reads.filter(r => r.bookId === bid);
-          const pages = rs.reduce((s, r) => s + r.unique, 0);
-          const rr = rs.reduce((s, r) => s + r.reread, 0);
-          return html`<li><button class="link" data-a="read-sum" data-read="${rs[rs.length - 1].id}">Чтение «${B.books.get(bid).title}»: +${pages} ${plural(pages, PAGE_FORMS)}${rr ? `, перечитано ${rr}` : ''}</button></li>`;
-        }) : ''}
-        ${doneWorkouts.map(w => html`<li><button class="link" data-a="wo-sum" data-wo="${w.id}">Тренировка: ${workoutSummary(T, w.id)?.main?.text ?? `${w.setCount} подходов`}</button></li>`)}
-        ${comps ? html`<li>Квестов выполнено: ${comps}</li>` : ''}
-        ${care ? html`<li>Базовый уход: ${care} из ${CARE_TASKS.length}</li>` : ''}
-      </ul>` : html`<p class="muted">Пока ничего не записано — и это не долг.</p>`}
-    </section>`);
+      </aside>` : ''}`);
+}
+
+function lineLink(l) {
+  if (l.kind === 'read') return html`<button class="link" data-a="read-sum" data-read="${l.id}">${l.text}</button>`;
+  if (l.kind === 'wo') return html`<button class="link" data-a="wo-sum" data-wo="${l.id}">${l.text}</button>`;
+  return html`${l.text}${l.sub ? html` <small class="muted">· ${l.sub}</small>` : ''}`;
+}
+
+function renderPlanCard(p, view, ctx) {
+  const q = p.ref.kind === 'quest' ? QUESTS.find(x => x.id === p.ref.questId) : null;
+  if (q?.program) return renderWorkoutPickCard(p, q, ctx);
+  if (p.ref.kind === 'quest' || p.ref.kind === 'stage') return renderPickCard(p, ctx);
+  const st = pickState(p, view, ctx.today);
+  const color = p.ref.kind === 'book' ? '#4a78b0' : p.ref.kind === 'workout' ? '#b33a2a' : 'var(--gold)';
+  let action = '';
+  if (p.ref.kind === 'workout') {
+    action = st.done ? html`<button class="btn small" data-a="wo-sum" data-wo="${st.wo.id}">Итог</button>`
+      : st.open ? html`<button class="btn small primary" data-a="wo-open" data-wo="${st.open.id}">Продолжить</button>`
+      : html`<button class="btn small primary" data-a="wo-pick" data-pick="${p.pickId}">Начать</button>`;
+  } else if (p.ref.kind === 'book') {
+    action = st.done && st.readId ? html`<button class="btn small" data-a="read-sum" data-read="${st.readId}">Итог</button>`
+      : html`<button class="btn small primary" data-a="book-go" data-book="${p.ref.bookId}">Читать</button>`;
+  } else if (p.ref.kind === 'goal') {
+    action = html`<button class="btn small primary" data-a="goal-go" data-goal="${p.ref.goalId}">Продолжить</button>`;
+  }
+  return html`
+    <article class="plan-card ${st.done ? 'done' : ''}" style="--c: ${color}" data-pick-card="${p.pickId}">
+      <span class="plan-main"><span class="plan-title">${st.done ? '✓ ' : ''}${pickLabel(p, view)}</span><span class="plan-state">${st.text}</span></span>
+      <span class="now-actions">
+        ${action}
+        ${st.done ? '' : html`<button class="btn small" data-a="pick-tomorrow" data-pick="${p.pickId}">На завтра</button>`}
+        ${st.done || st.open ? '' : html`<button class="btn small" data-a="pick-remove" data-pick="${p.pickId}">Убрать</button>`}
+      </span>
+    </article>`;
+}
+
+function renderPlanAdd(view, picks) {
+  const have = new Set(picks.map(p => refKey(p.ref)));
+  const books = view.books.list.filter(b => !b.archived && !b.finished);
+  const goals = [...view.questGoals.values()].filter(q => q.status === 'active' && !q.done);
+  const stages = goals.filter(q => q.type === 'project' && q.nextStage);
+  const tpl = PLAN_TEMPLATES.map(id => QUESTS.find(q => q.id === id)).filter(Boolean);
+  const item = (ref, label) => have.has(refKey(ref)) ? '' : html`<button class="btn small" data-a="plan-item" data-ref='${JSON.stringify(ref)}'>${label}</button>`;
+  return html`
+    <div class="add-list" role="group" aria-label="Добавить в план">
+      ${item({ kind: 'workout', slot: 'new' }, 'Тренировка')}
+      ${books.map(b => item({ kind: 'book', bookId: b.id }, `Чтение: «${b.title}»`))}
+      ${goals.map(q => item({ kind: 'goal', goalId: q.id }, `Цель: ${q.name}`))}
+      ${stages.map(q => item({ kind: 'stage', projectId: q.projectId, stageId: q.nextStage.id }, `Этап: ${q.nextStage.name} · ${q.project.name}`))}
+      <details class="info" data-details="plan-tpl" ${detailsAttr('plan-tpl')}><summary>Разовые действия</summary>
+        ${tpl.map(q => item({ kind: 'quest', questId: q.id }, q.name))}
+      </details>
+      <button class="btn small" data-a="plan-add-close">Закрыть</button>
+    </div>`;
+}
+
+// День недели: факты и намерения. Невыполненное намерение остаётся в истории без штрафа.
+function renderDayFlow(view, day) {
+  const d = view.days.get(day);
+  const lines = dayLines(d, view.books);
+  const picks = picksForDay(day);
+  return html`
+    <header class="flow-head"><h2>${fmtDay(day, { weekday: 'long', day: 'numeric', month: 'long' })}</h2>
+      ${d?.dev ? html`<p><span class="dev-mark">день развития ✓</span></p>` : html`<p class="muted">День развития не засчитан — нет чтения, тренировки или завершённого этапа.</p>`}</header>
+    <h3>Сделано</h3>
+    ${lines.length ? html`<ul class="sum-lines">${lines.map(l => html`<li>${lineLink(l)}</li>`)}</ul>` : html`<p class="muted">Пока нет записей.</p>`}
+    <h3>План</h3>
+    ${picks.length ? html`<ul class="sum-lines">${picks.map(p => {
+      const st = pickState(p, view, day);
+      return html`<li>${st.done ? '✓' : '○'} ${pickLabel(p, view)}${st.done ? '' : html` <small class="muted">— намерение не выполнено, без штрафа</small>`}</li>`;
+    })}</ul>` : html`<p class="muted">Пунктов плана не было.</p>`}`;
 }
 
 function renderBookCard(b) {
@@ -751,6 +924,7 @@ function renderFlow(view) {
   else if (f.kind === 'read-sum') content = renderReadSummary(view, f.readId);
   else if (f.kind === 'shelf') content = renderShelf(view);
   else if (f.kind === 'book') content = renderBookDetail(view, f.bookId);
+  else if (f.kind === 'day') content = renderDayFlow(view, f.day);
   else content = html`<p>Раздел не найден.</p>`;
   setHtml('flow', html`
     <nav class="flow-nav"><button class="btn small" data-a="flow-back">← ${f.back === 'hero' ? 'К герою' : 'На «Сегодня»'}</button></nav>
@@ -924,6 +1098,9 @@ function renderWorkoutSummary(view, woId) {
       ${sum.main ? html`
         <h2 id="sum-main" class="sum-main ${sum.main.kind}">${sum.main.text}</h2>
         ${sum.main.sub ? html`<p class="sum-sub">${sum.main.sub}</p>` : ''}` : html`<h2 id="sum-main">Занятие без подходов</h2>`}
+      ${renderNewFeats(view, { wo: w.id })}
+      ${w.legacy ? '' : [...view.questGoals.values()].filter(q => q.type === 'skill' && !q.done && q.status !== 'archived' && w.itemList.some(it => it.exId === q.exId && it.varId === q.varId && it.active.length))
+        .map(q => html`<p class="goal-line">Цель «${q.name}»: ${q.progress}</p>`)}
       <p class="sum-week">${sum.week.goal ?? sum.week.text}</p>
       ${sum.week.goal ? html`<p class="muted">${sum.week.text}</p>` : ''}
       <ul class="sum-ex">
@@ -950,6 +1127,16 @@ function renderWorkoutSummary(view, woId) {
     </section>`;
 }
 
+// Вехи и цели, которые открыл именно этот факт (основание достижения — эта тренировка или запись)
+function renderNewFeats(view, src) {
+  const key = src.wo ? 'wo' : 'read';
+  const id = src.wo ?? src.read;
+  const feats = view.feats.filter(f => f.unlocked && f.source?.[key] === id);
+  const goals = [...view.questGoals.values()].filter(q => q.done && q.source?.[key] === id);
+  if (!feats.length && !goals.length) return '';
+  return html`<div class="new-feats">${goals.map(q => html`<p>🎯 Цель выполнена: <b>${q.name}</b>${q.note ? ` · ${q.note}` : ''}</p>`)}${feats.map(f => html`<p>🏆 Новое достижение: <b>${f.name}</b> — ${f.desc}</p>`)}</div>`;
+}
+
 function renderReadSummary(view, readId) {
   const B = view.books;
   const sum = readSummary(B, readId);
@@ -962,7 +1149,9 @@ function renderReadSummary(view, readId) {
       <p class="eyebrow">Итог чтения · «${b.title}» · ${fmtDay(r.day, { weekday: 'long', day: 'numeric', month: 'long' })}${r.fixed && !r.del ? ' · исправлено' : ''}</p>
       <h2 id="sum-main" class="sum-main ${sum.main.kind}">${sum.main.text}</h2>
       ${sum.sub ? html`<p class="sum-sub">${sum.sub}</p>` : ''}
+      ${r.del ? '' : renderNewFeats(view, { read: readId })}
       ${r.del ? '' : html`<ul class="sum-lines">${sum.lines.map(l => html`<li>${l}</li>`)}</ul>`}
+      ${r.del ? '' : [...view.questGoals.values()].filter(q => q.type === 'read' && q.bookId === r.bookId && q.status !== 'archived' && !q.done).map(q => html`<p class="goal-line">Цель «${q.name}»: ${q.progress}</p>`)}
       ${sum.others.length ? html`<ul class="sum-lines">${sum.others.map(e => html`<li>${e.text}</li>`)}</ul>` : ''}
       ${r.note ? html`<p class="quote">«${r.note}»</p>` : ''}
       ${S.editRead === readId ? html`
@@ -1079,6 +1268,293 @@ function renderWorkoutPickCard(pick, quest, ctx) {
     </article>`;
 }
 
+// ===== «Квесты»: долгие цели =====
+// Первый экран — активные цели с измеримым результатом и следующим шагом. Ни одна цель не создаётся сама.
+S.goalForm = null;     // { type, exId, varId } — открытая форма новой цели
+S.goalEdit = null;     // questId в режиме изменения
+
+function renderQuestBoard(view) {
+  const all = [...view.questGoals.values()].sort((a, b) => a.created - b.created);
+  const active = all.filter(q => q.status === 'active' && !q.done);
+  const done = all.filter(q => q.done && q.status !== 'archived');
+  const paused = all.filter(q => q.status === 'paused' && !q.done);
+  const archived = all.filter(q => q.status === 'archived');
+  setHtml('quest-board', html`
+    ${S.goalForm ? renderGoalForm(view) : html`<button class="btn primary big" data-a="goal-new">+ Новая цель</button>`}
+    <h3 class="sec-title">Активные цели</h3>
+    ${active.length ? active.map(q => renderGoalCard(q, view)) : html`<p class="muted">Активных целей нет. Цель — то, что ты выбираешь сам: дочитать том, выйти на результат в упражнении, пройти этапы проекта.</p>`}
+    ${done.length ? html`<h3 class="sec-title">Выполненные</h3>${done.map(q => renderGoalCard(q, view))}` : ''}
+    ${paused.length ? html`<details class="info" data-details="goals-paused" ${detailsAttr('goals-paused')}><summary>На паузе (${paused.length})</summary>${paused.map(q => renderGoalCard(q, view))}</details>` : ''}
+    ${archived.length ? html`<details class="info" data-details="goals-archived" ${detailsAttr('goals-archived')}><summary>Архив целей (${archived.length})</summary>${archived.map(q => renderGoalCard(q, view))}</details>` : ''}`);
+
+  // Разовые действия — добровольные шаблоны плана. Повторяющиеся силовые и чтение — через тренировку и полку.
+  const today = todayKey();
+  const picked = new Set(picksForDay(today).filter(p => p.ref.kind === 'quest').map(p => p.ref.questId));
+  setHtml('quests', html`
+    <p class="explain">Разовые развивающие действия: их можно поставить в план или отметить сразу. Тренировки и чтение — через «Начать тренировку» и книжную полку.</p>
+    <div class="now-actions"><button class="btn small" data-a="wo-quick">Тренировка</button><button class="btn small" data-a="shelf">Книжная полка</button></div>
+    ${PLAN_TEMPLATES.map(id => QUESTS.find(q => q.id === id)).filter(Boolean).map(q => html`
+      <div class="template-row">
+        <span class="t-name">${q.name}</span>
+        <button class="btn small" data-pick-quest="${q.id}" ${picked.has(q.id) ? 'disabled' : ''}>${picked.has(q.id) ? 'В плане' : 'В план'}</button>
+        <button class="btn small" data-quest="${q.id}" ${questLeft(q) > 0 ? '' : 'disabled'}>${questLeft(q) > 0 ? 'Сделано' : 'Отмечено'}</button>
+      </div>`)}`);
+  renderProjects();
+}
+
+function renderGoalCard(q, view) {
+  const today = todayKey();
+  const inPlan = picksForDay(today).some(p => p.ref.kind === 'goal' && p.ref.goalId === q.id);
+  const editing = S.goalEdit === q.id;
+  const statusText = q.status === 'paused' ? ' · на паузе' : q.status === 'archived' ? ' · в архиве' : '';
+  return html`
+    <article class="goal-card ${q.type} ${q.done ? 'done' : ''}" id="goal-${q.id}">
+      <span class="goal-type">${QUEST_TYPES[q.type]}${statusText}${q.done ? ` · выполнено ${fmtDay(q.doneDay)}` : ''}</span>
+      <h3>${q.done ? '✓ ' : ''}${q.name}</h3>
+      ${q.condition ? html`<p class="muted">Условие: ${q.condition}</p>` : ''}
+      <p class="goal-progress">${q.progress}</p>
+      <div class="bar" aria-hidden="true"><div class="bar-fill" style="width: ${Math.round(Math.min(1, q.ratio ?? 0) * 100)}%"></div></div>
+      ${q.type === 'read' && q.book ? html`<p class="muted">До начала цели прочитано до с. ${Math.max(q.startPage, q.book.start)} · за период цели: +${q.during} ${plural(q.during, PAGE_FORMS)}</p>` : ''}
+      ${q.next && q.status === 'active' ? html`<p class="goal-next">Следующий шаг: <b>${q.next}</b></p>` : ''}
+      ${q.type === 'project' && q.project ? html`
+        <ol class="goal-stages">${q.project.list.map(st => html`<li class="${st.done ? 'done' : ''}">${st.done ? '✓ ' : ''}${st.name}
+          ${q.status === 'active' ? html`<button class="link" data-a="stage-toggle" data-project="${q.projectId}" data-stage="${st.id}">${st.done ? 'вернуть' : 'готово'}</button>` : ''}</li>`)}</ol>` : ''}
+      ${q.note ? html`<p class="muted">Как хочу отметить результат: ${q.note}</p>` : ''}
+      ${q.done && q.source?.wo ? html`<button class="link" data-a="wo-sum" data-wo="${q.source.wo}">Тренировка, которой выполнено</button>` : ''}
+      ${q.done && q.source?.read ? html`<button class="link" data-a="read-sum" data-read="${q.source.read}">Запись чтения, которой выполнено</button>` : ''}
+      ${editing ? renderGoalEdit(q) : html`
+        <div class="now-actions">
+          ${q.status === 'active' && !q.done ? html`<button class="btn primary small" data-a="goal-go" data-goal="${q.id}">Продолжить</button>
+            <button class="btn small" data-a="goal-plan" data-goal="${q.id}" ${inPlan ? 'disabled' : ''}>${inPlan ? 'В плане' : 'В план на сегодня'}</button>` : ''}
+          <button class="btn small" data-a="goal-edit" data-goal="${q.id}">Изменить</button>
+          ${q.status === 'active' && !q.done ? html`<button class="btn small" data-a="goal-status" data-goal="${q.id}" data-value="paused">Пауза</button>` : ''}
+          ${q.status === 'paused' ? html`<button class="btn small" data-a="goal-status" data-goal="${q.id}" data-value="active">Возобновить</button>` : ''}
+          ${q.status === 'archived' ? html`<button class="btn small" data-a="goal-status" data-goal="${q.id}" data-value="active">Вернуть из архива</button>`
+            : html`<button class="btn small" data-a="goal-status" data-goal="${q.id}" data-value="archived">В архив</button>`}
+        </div>`}
+    </article>`;
+}
+
+function renderGoalEdit(q) {
+  return html`
+    <form class="goal-form" data-form="goal-edit" data-goal="${q.id}" novalidate>
+      <label>Название <input name="name" maxlength="120" value="${q.name}"></label>
+      ${q.type === 'read' ? html`<label>До страницы (пусто — до конца книги) <input name="target" inputmode="numeric" value="${q.target ?? ''}"></label>` : ''}
+      ${q.type === 'skill' ? html`<label>Подходов <input name="n" inputmode="numeric" value="${q.n}"></label><label>Не меньше <input name="m" inputmode="numeric" value="${q.m}"></label>` : ''}
+      <label>Как хочу отметить результат — по желанию <input name="note" maxlength="300" value="${q.note}"></label>
+      ${errLine('goal-edit')}
+      <div class="now-actions"><button class="btn primary small" type="submit">Сохранить</button><button class="btn small" type="button" data-a="goal-edit-cancel">Отмена</button></div>
+    </form>`;
+}
+
+function renderGoalForm(view) {
+  const f = S.goalForm;
+  const T = view.training;
+  const B = view.books;
+  const v = k => inputVal(`goal:${k}`);
+  let body = '';
+  if (f.type === 'read') {
+    const books = B.list.filter(b => !b.archived && !b.finished);
+    const bookId = f.bookId ?? B.selected ?? books[0]?.id;
+    const b = B.books.get(bookId);
+    body = books.length ? html`
+      <label>Издание <select name="book" data-goalf="bookId">${books.map(x => html`<option value="${x.id}" ${x.id === bookId ? 'selected' : ''}>${x.title}${x.volume ? ` · т. ${x.volume}` : ''} (с. ${x.position} из ${x.pages})</option>`)}</select></label>
+      <label>До какой страницы — последняя страница книги или граница романа внутри тома
+        <input name="target" inputmode="numeric" pattern="[0-9]*" data-fkey="goal:target" value="${v('target')}" placeholder="${b ? `до конца — ${b.pages}` : ''}"></label>
+      ${b ? html`<p class="muted">Уже прочитано: до с. ${b.maxPos}. В цели это будет видно отдельно от страниц за её период.</p>` : ''}`
+      : html`<p class="muted">Сначала добавь книгу. <button class="link" data-a="book-add">Добавить книгу</button></p>`;
+  } else if (f.type === 'skill') {
+    const exs = [...T.catalog.values()];
+    const ex = T.catalog.get(f.exId) ?? exs[0];
+    const varId = ex.variants.some(x => x.id === f.varId) ? f.varId : ex.variants[0].id;
+    const def = resolveDef(T.catalog, ex.id, varId);
+    body = html`
+      <label>Упражнение <select name="ex" data-goalf="exId">${exs.map(x => html`<option value="${x.id}" ${x.id === ex.id ? 'selected' : ''}>${x.name}</option>`)}</select></label>
+      <label>Вариант <select name="var" data-goalf="varId">${ex.variants.map(x => html`<option value="${x.id}" ${x.id === varId ? 'selected' : ''}>${x.name}</option>`)}</select></label>
+      <p class="muted">Единица: ${unitLabel(def)}</p>
+      ${def.measure === 'load' ? html`<label>Вес одной гантели, кг <input name="kg" inputmode="decimal" data-fkey="goal:kg" value="${v('kg') || (lastKg(T, def) !== undefined ? String(lastKg(T, def)).replace('.', ',') : '')}"></label>` : ''}
+      <label>Подходов в одной тренировке <input name="n" inputmode="numeric" pattern="[0-9]*" data-fkey="goal:n" value="${v('n') || '3'}"></label>
+      <label>Каждый не меньше (${def.measure === 'time' ? 'секунд' : 'повторов'}) <input name="m" inputmode="numeric" pattern="[0-9]*" data-fkey="goal:m" value="${v('m') || '8'}"></label>
+      <p class="muted">Засчитывается одна завершённая тренировка, где все подходы выполнены. Подходы из разных дней не складываются.</p>`;
+  } else {
+    const free = [...view.projects.values()].filter(pr => !pr.archived && ![...view.questGoals.values()].some(q => q.projectId === pr.id));
+    body = html`
+      <label>Название <input name="pname" maxlength="120" data-fkey="goal:pname" value="${v('pname')}" placeholder="Например: Провести ваншот"></label>
+      <label>Этапы по порядку — по одному в строке
+        <textarea name="stages" rows="4" data-fkey="goal:stages" placeholder="Выбрать приключение&#10;Подготовить персонажей&#10;Провести игру">${v('stages')}</textarea></label>
+      ${free.length ? html`<label>…или взять существующую задачу <select name="existing"><option value="">— новая —</option>${free.map(pr => html`<option value="${pr.id}">${pr.name} (${pr.list.length} ${plural(pr.list.length, ['этап', 'этапа', 'этапов'])})</option>`)}</select></label>` : ''}`;
+  }
+  return html`
+    <form class="goal-form" data-form="goal-new" novalidate>
+      <h3>Новая цель</h3>
+      <div class="type-tabs" role="group" aria-label="Тип цели">
+        ${Object.entries(QUEST_TYPES).map(([k, name]) => html`<button type="button" class="btn small" data-a="goal-type" data-type="${k}" aria-pressed="${f.type === k ? 'true' : 'false'}">${name}</button>`)}
+      </div>
+      ${body}
+      ${f.type !== 'project' ? html`<label>Название — по желанию <input name="name" maxlength="120" data-fkey="goal:name" value="${v('name')}"></label>` : ''}
+      <label>Как хочу отметить результат — по желанию <input name="note" maxlength="300" data-fkey="goal:note" value="${v('note')}"></label>
+      ${S.goalWarn ? html`<div class="warn" role="alert"><p>${S.goalWarn.text}</p>${S.goalWarn.suggest ? html`<button type="button" class="btn small primary" data-a="goal-suggest">Взять ${S.goalWarn.suggest.label}</button>` : ''}</div>` : ''}
+      ${errLine('goal')}
+      <div class="now-actions"><button class="btn primary" type="submit">Создать цель</button><button class="btn" type="button" data-a="goal-cancel">Отмена</button></div>
+    </form>`;
+}
+
+function goalFormReset() {
+  S.goalForm = null;
+  S.goalWarn = null;
+  delete S.errors.goal;
+  for (const k of [...S.inputs.keys()]) if (k.startsWith('goal:')) S.inputs.delete(k);
+}
+
+async function createGoal(form) {
+  const v = getState();
+  const f = S.goalForm;
+  const T = v.training;
+  const note = form.note.value.trim().slice(0, 300);
+  const custom = (form.elements.namedItem('name')?.value ?? '').trim().slice(0, 120); // form.name — атрибут формы, не поле
+  delete S.errors.goal;
+  S.goalWarn = null;
+  const err = (t) => { S.errors.goal = t; render(); };
+  const questId = crypto.randomUUID();
+  const base = { k: 'quest-add', questId, ...(note ? { note } : {}) };
+  if (f.type === 'read') {
+    const b = v.books.books.get(form.book?.value);
+    if (!b) return err('Выбери книгу');
+    const raw = form.target.value.trim();
+    const target = raw === '' ? undefined : parseNum(raw);
+    if (target !== undefined && (!Number.isInteger(target) || target < 1)) return err('Страница — целое число от 1');
+    if (target !== undefined && target > b.pages) return err(`В этом издании ${b.pages} ${plural(b.pages, PAGE_FORMS)}`);
+    const goalPage = target ?? b.pages;
+    if (b.maxPos >= goalPage) {
+      S.goalWarn = { text: `Уже достигнуто: закладка на с. ${b.maxPos}. Выбери границу дальше — например, конец книги (с. ${b.pages}).` };
+      render();
+      return;
+    }
+    const name = custom || (target ? `«${b.title}» до с. ${target}` : `Дочитать «${b.title}»`);
+    if (await writeActs([{ ...base, type: 'read', name, bookId: b.id, ...(target ? { target } : {}), startPage: b.maxPos }])) {
+      goalFormReset();
+      showMessage(`Цель создана: ${name}`);
+    }
+  } else if (f.type === 'skill') {
+    const ex = T.catalog.get(form.ex.value);
+    const varId = form.var.value;
+    const def = resolveDef(T.catalog, ex.id, varId);
+    const n = parseNum(form.n.value);
+    const m = parseNum(form.m.value);
+    let kg;
+    if (def.measure === 'load') {
+      kg = parseNum(form.kg.value, { decimal: true });
+      if (!Number.isFinite(kg) || kg < 0 || kg > 500) return err('Укажи вес одной гантели (0–500 кг) — другая нагрузка учитывается отдельно');
+    }
+    if (!Number.isInteger(n) || n < 1 || n > 20) return err('Подходов — от 1 до 20');
+    if (!Number.isInteger(m) || m < 1) return err('Минимум в подходе — целое число от 1');
+    const prev = skillAlreadyDone(T, ex.id, varId, kg, n, m);
+    if (prev) {
+      const step = MEASURES[def.measure].step;
+      S.goalWarn = { text: `Уже достигнуто ${fmtDay(prev.day)}: ${patternText(prev.sets, def.measure)}. Эта веха есть в истории — выбери цель выше.`,
+        suggest: { label: `${n} × ${m + step}`, n, m: m + step } };
+      render();
+      return;
+    }
+    const name = custom || `${cap(setsWord(n))} ${poWord(m, def.measure)} — ${def.name.toLowerCase()}`;
+    if (await writeActs([{ ...base, type: 'skill', name, exId: ex.id, varId, n, m, ...(kg !== undefined ? { kg } : {}) }])) {
+      goalFormReset();
+      showMessage(`Цель создана: ${name}`);
+    }
+  } else {
+    let projectId = form.existing?.value || '';
+    let name;
+    if (projectId) {
+      name = v.projects.get(projectId)?.name;
+    } else {
+      name = form.pname.value.trim();
+      const stages = form.stages.value.split('\n').map(x => x.trim()).filter(Boolean);
+      if (!name) return err('Напиши название проекта');
+      if (!stages.length) return err('Добавь хотя бы один этап');
+      const payload = newProjectPayload(name, stages);
+      projectId = payload.projectId;
+      if (!(await writePlanEvent(payload))) return;
+    }
+    if (await writeActs([{ ...base, type: 'project', name: name.slice(0, 120), projectId }])) {
+      goalFormReset();
+      showMessage(`Цель создана: ${name}`);
+    }
+  }
+  render();
+}
+
+async function goalGo(goalId) {
+  const v = getState();
+  const q = v.questGoals.get(goalId);
+  if (!q) return;
+  if (q.type === 'read') {
+    await selectBook(q.bookId);
+    closeFlow('today');
+    document.getElementById(`page-${q.bookId}`)?.focus();
+  } else if (q.type === 'skill') {
+    const def = resolveDef(v.training.catalog, q.exId, q.varId);
+    startWorkout({ src: 'free', items: [newItem(q.exId, q.varId, { sets: q.n, target: Array(q.n).fill(q.m) })] });
+    if (def.measure === 'load' && q.kg !== undefined) showMessage(`Вес цели: ${fmtNum(q.kg)} кг — другой вес учитывается отдельно`);
+  } else if (q.nextStage) {
+    ui.screen = 'quests';
+    saveUi();
+    applyUi();
+    render();
+    document.getElementById(`goal-${q.id}`)?.scrollIntoView({ block: 'start' });
+  }
+}
+
+async function goalStatus(goalId, value) {
+  const q = getState().questGoals.get(goalId);
+  if (!q) return;
+  if (value === 'archived' && !(await ask(`Перенести цель «${q.name}» в архив? Предложения по ней исчезнут, фактические занятия и история останутся.`, { ok: 'В архив' }))) return;
+  if (await writeActs([{ k: 'quest-set', questId: goalId, field: 'status', value }])) {
+    showMessage(value === 'paused' ? 'Цель на паузе' : value === 'archived' ? 'Цель в архиве' : 'Цель снова активна');
+  }
+  render();
+}
+
+async function editGoal(form, goalId) {
+  const q = getState().questGoals.get(goalId);
+  if (!q) return;
+  const payloads = [];
+  const name = (form.elements.namedItem('name')?.value ?? '').trim();
+  if (!name) { S.errors['goal-edit'] = 'Название не может быть пустым'; render(); return; }
+  if (name !== q.name) payloads.push({ field: 'name', value: name.slice(0, 120) });
+  const note = form.note.value.trim().slice(0, 300);
+  if (note !== q.note) payloads.push({ field: 'note', value: note });
+  if (q.type === 'read') {
+    const raw = form.target.value.trim();
+    const t = raw === '' ? null : parseNum(raw);
+    if (t !== null && (!Number.isInteger(t) || t < 1 || (q.book && t > q.book.pages))) { S.errors['goal-edit'] = `Страница — от 1 до ${q.book?.pages}`; render(); return; }
+    if (t !== q.target) payloads.push({ field: 'target', value: t });
+  }
+  if (q.type === 'skill') {
+    const n = parseNum(form.n.value);
+    const m = parseNum(form.m.value);
+    if (!Number.isInteger(n) || n < 1 || n > 20 || !Number.isInteger(m) || m < 1) { S.errors['goal-edit'] = 'Подходов 1–20, минимум — от 1'; render(); return; }
+    if (n !== q.n) payloads.push({ field: 'n', value: n });
+    if (m !== q.m) payloads.push({ field: 'm', value: m });
+  }
+  delete S.errors['goal-edit'];
+  if (!payloads.length || await writeActs(payloads.map(x => ({ k: 'quest-set', questId: goalId, ...x })))) {
+    S.goalEdit = null;
+    showMessage('Цель сохранена; прогресс пересчитан по фактам');
+  }
+  render();
+}
+
+// Завершение этапа вручную — из плана, карточки цели или быстрого входа. Один этап — один факт.
+async function stageToggle(projectId, stageId, done) {
+  const before = getState();
+  const st = before.projects.get(projectId)?.stages.get(stageId);
+  if (!st || st.done === done) return;
+  if (await writePlanEvent({ op: 'stage-done', projectId, stageId, done }, done ? `Этап готов: ${st.name}` : `Этап снова в работе: ${st.name}`)) {
+    const notes = celebrate(before, getState());
+    if (notes.length) showMessage([done ? `Этап готов: ${st.name}` : 'Этап снова в работе', ...notes].join(' · '));
+  }
+}
+
 // ===== «Герой»: развитие =====
 function branchOpen(id) { return ui.open[id] === true; }
 function branch(id, title, summary, body) {
@@ -1098,7 +1574,14 @@ function renderGrowth(view) {
   const allWorkouts = [...T.byDay.values()].reduce((t, l) => t + l.length, 0);
   const lastW = [...T.byDay.keys()].sort().pop();
   const pagesAll = B.list.reduce((t, b) => t + b.appPages, 0);
-  const legacyReading = view.quests.filter(e => ['read', 'read-start-10'].includes(e.questId)).length;
+  const legacyReading = view.quests.filter(e => LEGACY_READING_QUESTS.includes(e.questId)).length;
+  const daysPassed = Math.min(7, Math.round((new Date(today + 'T12:00:00') - new Date(cWeekKey(today) + 'T12:00:00')) / DAY_MS) + 1);
+  const devWeek = Array.from({ length: daysPassed }, (_, i) => view.days.get(cAddDays(cWeekKey(today), i))?.dev).filter(Boolean).length;
+  // Регулярность — автоматически по фактическим занятиям: последние 4 недели и текущий месяц
+  const from28 = cAddDays(today, -27);
+  const w28 = [...T.byDay].filter(([d]) => d >= from28).reduce((t, [, l]) => t + l.length, 0);
+  const wMonth = [...T.byDay].filter(([d]) => d.slice(0, 7) === today.slice(0, 7)).reduce((t, [, l]) => t + l.length, 0);
+  const r28 = [...B.byDay.keys()].filter(d => d >= from28).length;
 
   // Ряды по упражнениям
   const byEx = new Map();
@@ -1130,6 +1613,7 @@ function renderGrowth(view) {
   const bodyBranch = html`
     <p class="explain">Единица — реальные подходы, повторы, секунды и килограммы по каждому упражнению и варианту. Период — неделя с понедельника 04:00 и всё время. Источник — подтверждённые подходы занятий${T.legacy.length ? ' и отметки старой программы' : ''}. Разные единицы не складываются в общий показатель «силы».</p>
     <p>Тренировок за неделю: <b>${wk.workouts}</b>${view.goals['workouts-week'] ? ` · ${goalText(wk.workouts, view.goals['workouts-week'])}` : ''} · за всё время: <b>${allWorkouts}</b>${lastW ? ` · последняя ${fmtDay(lastW)}` : ''}</p>
+    <p>Регулярность: за 4 недели — <b>${w28}</b> ${plural(w28, WORKOUT)}${w28 ? ` (в среднем ${fmtNum(w28 / 4)} в неделю)` : ''} · в этом месяце — ${wMonth}</p>
     ${bars('workouts', maxW, WORKOUT)}
     ${byEx.size ? [...byEx].map(([exId, list]) => {
       const ex = T.catalog.get(exId);
@@ -1160,6 +1644,7 @@ function renderGrowth(view) {
   const mindBranch = html`
     <p class="explain">Страницы показывают прогресс чтения, а не «процент интеллекта». Вклад — уникальные страницы после стартовой закладки; перечитывание — отдельная практика. Период — неделя с понедельника 04:00 и всё время.</p>
     <p>Страниц за неделю: <b>${wk.pages}</b>${wk.reread ? `, перечитано ${wk.reread}` : ''} · дней с чтением: ${wk.readingDays}${view.goals['reading-days-week'] ? ` из ${view.goals['reading-days-week']}` : ''} · за всё время в приложении: <b>${pagesAll}</b></p>
+    <p>Регулярность: дней с чтением за 4 недели — <b>${r28}</b></p>
     ${bars('pages', maxP, PAGE_FORMS)}
     ${B.list.length ? html`<ul class="book-list">${B.list.map(b => html`
       <li>
@@ -1177,10 +1662,12 @@ function renderGrowth(view) {
       <tbody>
         <tr><th>Тренировки</th>${wk.days.map(d => html`<td class="${d.workouts === null ? 'gap' : ''}">${d.future ? '' : d.workouts ?? '—'}</td>`)}</tr>
         <tr><th>Страницы</th>${wk.days.map(d => html`<td class="${d.pages === null ? 'gap' : ''}">${d.future ? '' : d.pages ?? '—'}</td>`)}</tr>
+        <tr><th>Развитие</th>${wk.days.map(d => html`<td>${d.future ? '' : view.days.get(d.day)?.dev ? '✓' : '·'}</td>`)}</tr>
       </tbody>
     </table>`;
 
   setHtml('growth', html`
+    <p class="dev-line">Дней развития на этой неделе: <b>${devWeek}</b> из ${daysPassed} · чтение, тренировка или завершённый этап</p>
     <div class="directions">
       <button class="dir-card body" data-a="branch" data-id="g-body"><span class="dir-name">Физическая форма</span><span class="dir-val">${wk.workouts}</span><span class="dir-unit">${plural(wk.workouts, WORKOUT)} за неделю</span></button>
       <button class="dir-card mind" data-a="branch" data-id="g-mind"><span class="dir-name">Интеллект · чтение</span><span class="dir-val">${wk.pages}</span><span class="dir-unit">${plural(wk.pages, PAGE_FORMS)} за неделю</span></button>
@@ -1188,11 +1675,51 @@ function renderGrowth(view) {
     ${grid}
     ${branch('g-body', 'Физическая форма', `${byEx.size} ${plural(byEx.size, ['упражнение', 'упражнения', 'упражнений'])}`, bodyBranch)}
     ${branch('g-mind', 'Интеллект › Чтение', `${B.list.length} ${plural(B.list.length, ['книга', 'книги', 'книг'])}`, mindBranch)}
-    ${branch('g-goals', 'Цели недели', Object.values(view.goals).some(Boolean) ? 'заданы' : 'по желанию', renderGoals(view))}
-    ${branch('g-habits', 'Привычки и отдых', view.habits.size ? `${view.habits.size}` : 'по желанию', renderHabits(view))}
+    ${branch('h-feats', 'Достижения', `${view.feats.filter(f => f.unlocked).length} из ${view.feats.length}`, renderFeats(view))}
+    ${branch('h-archive', 'Архив', 'золото, покупки, отдых', renderArchive(view))}
     ${branch('g-hints', 'Подсказки и уведомления', 'только в игре', html`
       <p>Подсказки показываются только в открытой игре, на экране «Сегодня»: по одной, с действиями «Продолжить», «Позже» (до следующего игрового дня) и «Отключить». Фоновых уведомлений при закрытой вкладке нет — для них нужен отдельный канал доставки.</p>
       <button class="btn small" data-a="hints-reset">Вернуть отключённые и отложенные подсказки</button>`)}`);
+}
+
+function renderFeats(view) {
+  const srcLink = f => f.source?.wo ? html`<button class="link" data-a="wo-sum" data-wo="${f.source.wo}">к результату</button>`
+    : f.source?.read ? html`<button class="link" data-a="read-sum" data-read="${f.source.read}">к результату</button>`
+    : f.source?.day ? html`<button class="link" data-a="day" data-day="${f.source.day}">к дню</button>`
+    : f.source?.quest ? html`<button class="link" data-a="goal-show" data-goal="${f.source.quest}">к цели</button>` : '';
+  const old = view.achievements.filter(a => a.claimed || a.unlocked);
+  return html`
+    <p class="explain">Открываются сами по фактам чтения, тренировок и проектов. Дата — день факта; исправление факта пересчитывает достижение. Золота за них нет.</p>
+    ${view.feats.map(f => html`
+      <div class="feat ${f.unlocked ? '' : 'locked'}">
+        ${iconImg(f.unlocked ? ASSETS.trophy : ASSETS.lock, 'feat-icon')}
+        <div><b>${f.name}</b><br><small>${f.desc}</small><br>
+          <small class="muted">${f.unlocked ? html`Открыто ${fmtDay(f.day)} · ${srcLink(f)}` : `Пока нет${f.target > 1 ? ` · ${f.cur} из ${f.target}` : ''}`}</small></div>
+      </div>`)}
+    ${old.length ? html`
+      <details class="info" data-details="feats-old" ${detailsAttr('feats-old')}><summary>Исторические ачивки (до квестов-целей): ${old.length}</summary>
+        <ul>${old.map(a => html`<li>${a.icon} ${a.name}${a.claimed ? ` — получено +${a.claimGold} монет` : ' — условие выполнялось, награда не забиралась'}</li>`)}</ul>
+      </details>` : ''}`;
+}
+
+function renderArchive(view) {
+  const purchases = [...view.purchases].sort((a, b) => b.ts - a.ts);
+  const leisure = save.log.filter(e => !e.deleted && e.type === 'leisure').sort((a, b) => b.ts - a.ts);
+  const habits = [...view.habits.values()];
+  const goals = Object.entries(view.goals).filter(([, n]) => n);
+  return html`
+    <p class="explain">Магазин и учёт отдыха закрыты. Баланс, прошлые покупки и награды сохранены здесь; новых покупок и выдач золота за старые ачивки нет.</p>
+    <p>Золото: ${goldLabel(view.gold)}</p>
+    <details class="info" data-details="arch-buy" ${detailsAttr('arch-buy')}><summary>Покупки (${purchases.length})</summary>
+      ${purchases.length ? html`<table class="archive-table">${purchases.map(e => html`<tr><td>${fmtDay(cDayKey(e.ts))}</td><td>${REWARDS.find(r => r.id === e.rewardId)?.name ?? e.rewardId}${e.minutes ? ` (${e.minutes} мин)` : ''}</td><td>${e.cost}</td></tr>`)}</table>` : html`<p class="muted">Покупок не было.</p>`}
+    </details>
+    <details class="info" data-details="arch-leisure" ${detailsAttr('arch-leisure')}><summary>Записи отдыха (${leisure.length})</summary>
+      ${leisure.length ? html`<table class="archive-table">${leisure.slice(0, 50).map(e => html`<tr><td>${fmtDay(cDayKey(e.start))}</td><td>${fmtTime(e.start)}–${fmtTime(e.end)}</td><td>${leisureCategoryName(e.category)}</td></tr>`)}</table>${leisure.length > 50 ? html`<p class="muted">Показаны последние 50.</p>` : ''}` : html`<p class="muted">Записей не было.</p>`}
+    </details>
+    ${habits.length || goals.length ? html`<details class="info" data-details="arch-goals" ${detailsAttr('arch-goals')}><summary>Прежние ориентиры</summary><ul>
+      ${habits.map(h => html`<li>Привычка: ${habitName(h)}${h.target ? ` · ориентир ${h.target}` : ''}</li>`)}
+      ${goals.map(([id, n]) => html`<li>${GOALS.find(g => g.id === id)?.name ?? id}: ${n}</li>`)}
+    </ul></details>` : ''}`;
 }
 
 function renderGoals(view) {
@@ -1373,6 +1900,11 @@ document.addEventListener('change', (e) => {
       if (target) writeActs([{ k: 'wo-item', woId: w.id, itemId: it.id, op: 'target', target }]).then(render);
       else render();
     });
+  } else if (el.matches('[data-goalf]')) {
+    S.goalForm[el.dataset.goalf] = el.value;
+    if (el.dataset.goalf === 'exId') S.goalForm.varId = null;
+    S.goalWarn = null;
+    render();
   } else if (el.matches('[data-a="photo-a"]')) { S.photos.a = el.value; render(); }
   else if (el.matches('[data-a="photo-b"]')) { S.photos.b = el.value; render(); }
 });
@@ -1392,6 +1924,8 @@ document.addEventListener('submit', async (e) => {
   else if (kind === 'book-add') addBook(form);
   else if (kind === 'book-edit') editBook(form, form.dataset.book);
   else if (kind === 'photo') savePhoto(form);
+  else if (kind === 'goal-new') createGoal(form);
+  else if (kind === 'goal-edit') editGoal(form, form.dataset.goal);
   else if (kind === 'goals') {
     const payloads = [];
     const goals = getState().goals;
@@ -1432,6 +1966,43 @@ document.addEventListener('click', async (e) => {
       return;
     }
     case 'flow-back': closeFlow(); return;
+    case 'wo-quick': startWorkout({ src: 'free' }); return;
+    case 'wo-pick': startWorkout({ src: 'free', pickId: d.pick }); return;
+    case 'plan-add': S.planAdd = true; render(); return;
+    case 'plan-add-close': S.planAdd = false; render(); return;
+    case 'plan-item': addPlanItem(JSON.parse(d.ref)); return;
+    case 'pick-tomorrow': movePick(d.pick, cAddDays(todayKey(), 1)); return;
+    case 'pick-remove': removePick(d.pick); return;
+    case 'book-go': await selectBook(d.book); document.getElementById(`page-${d.book}`)?.focus(); return;
+    case 'day': openFlow('day', { day: d.day }); return;
+    case 'goal-new': {
+      S.goalForm = { type: getState().books.list.length ? 'read' : 'skill' };
+      S.goalWarn = null;
+      ui.flow = null;
+      ui.screen = 'quests';
+      saveUi(); applyUi(); render();
+      document.querySelector('[data-form="goal-new"]')?.scrollIntoView({ block: 'start' });
+      return;
+    }
+    case 'goal-type': S.goalForm = { type: d.type }; S.goalWarn = null; delete S.errors.goal; render(); return;
+    case 'goal-cancel': goalFormReset(); render(); return;
+    case 'goal-suggest': {
+      const sg = S.goalWarn?.suggest;
+      if (sg) { S.inputs.set('goal:n', String(sg.n)); S.inputs.set('goal:m', String(sg.m)); S.goalWarn = null; render(); }
+      return;
+    }
+    case 'goal-go': goalGo(d.goal); return;
+    case 'goal-plan': addPlanItem({ kind: 'goal', goalId: d.goal }); return;
+    case 'goal-edit': S.goalEdit = d.goal; render(); return;
+    case 'goal-edit-cancel': S.goalEdit = null; render(); return;
+    case 'goal-status': goalStatus(d.goal, d.value); return;
+    case 'goal-show': ui.flow = null; ui.screen = 'quests'; saveUi(); applyUi(); render(); document.getElementById(`goal-${d.goal}`)?.scrollIntoView({ block: 'start' }); return;
+    case 'stage-done': stageToggle(d.project, d.stage, true); return;
+    case 'stage-toggle': {
+      const st = getState().projects.get(d.project)?.stages.get(d.stage);
+      if (st) stageToggle(d.project, d.stage, !st.done);
+      return;
+    }
     case 'wo-free': startWorkout({ src: 'free' }); return;
     case 'wo-repeat': startWorkout({ src: 'repeat', ref: d.wo }); return;
     case 'wo-program': startWorkout({ src: 'program', ref: d.ref, pickId: d.pick }); return;
@@ -1480,8 +2051,7 @@ document.addEventListener('click', async (e) => {
       const t = d.target;
       if (t === 'book-add') { S.addBook = true; openFlow('shelf'); }
       else if (t === 'wo-free') startWorkout({ src: 'free' });
-      else if (t === 'goals') goHero('g-goals');
-      else if (t === 'habits') goHero('g-habits');
+      else if (t === 'goal-new') b.ownerDocument.querySelector('[data-a="goal-new"]')?.click();
       else if (t === 'photos') { ui.open['g-body'] = true; goHero('g-body'); document.getElementById('g-photos')?.scrollIntoView(); }
       else if (t === 'export') exportSave();
       return;

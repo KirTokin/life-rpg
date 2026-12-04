@@ -79,7 +79,8 @@ function fmtDate(day, withWeekday = false) {
 
 // ----- Проверка событий 'act' -----
 const ACT_KINDS = new Set(['book-add', 'book-set', 'book-select', 'read', 'read-fix', 'ex-add', 'tpl-save', 'tpl-remove',
-  'wo-start', 'wo-item', 'wo-set', 'wo-set-fix', 'wo-finish', 'wo-discard', 'goal-set', 'habit-set']);
+  'wo-start', 'wo-item', 'wo-set', 'wo-set-fix', 'wo-finish', 'wo-discard', 'goal-set', 'habit-set', 'quest-add', 'quest-set']);
+const QUEST_STATUSES = ['active', 'paused', 'archived'];
 const isId = v => typeof v === 'string' && v.length > 0 && v.length <= 64;
 const isDay = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
 const isInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
@@ -148,6 +149,19 @@ function validActPayload(p) {
     case 'wo-finish': return isId(p.woId) && opt(p.auto, x => typeof x === 'boolean');
     case 'wo-discard': return isId(p.woId) && opt(p.auto, x => typeof x === 'boolean');
     case 'goal-set': return GOALS.some(g => g.id === p.goalId) && isInt(p.value, 0, 10000);
+    case 'quest-add':
+      if (!(isId(p.questId) && QUEST_TYPES[p.type] && isText(p.name, 120, 1) && opt(p.note, x => isText(x, 300)))) return false;
+      if (p.type === 'read') return isId(p.bookId) && opt(p.target, x => isInt(x, 1, BOOK_MAX_PAGES)) && isInt(p.startPage, 0, BOOK_MAX_PAGES);
+      if (p.type === 'skill') return isId(p.exId) && isId(p.varId) && isInt(p.n, 1, 20) && isInt(p.m, 1, 86400) && opt(p.kg, x => Number.isFinite(x) && x >= 0 && x <= 500);
+      return isId(p.projectId);
+    case 'quest-set':
+      return isId(p.questId) && (
+        (p.field === 'name' && isText(p.value, 120, 1))
+        || (p.field === 'note' && isText(p.value, 300))
+        || (p.field === 'status' && QUEST_STATUSES.includes(p.value))
+        || (p.field === 'target' && (p.value === null || isInt(p.value, 1, BOOK_MAX_PAGES)))
+        || ((p.field === 'n') && isInt(p.value, 1, 20))
+        || ((p.field === 'm') && isInt(p.value, 1, 86400)));
     case 'habit-set':
       return isId(p.habitId) && (p.off === true || (
         ['any', ...LEISURE.categories.map(c => c.id)].includes(p.cat) && Boolean(HABIT_OPTIONS.when[p.when])
@@ -870,4 +884,250 @@ function habitStats(h, log, today) {
   const withData = full.filter(x => x.data > 0);
   const avg = withData.length ? Math.round(withData.reduce((t, x) => t + x.value, 0) / withData.length) : null;
   return { cur, prev, avg, avgWeeks: withData.length, target: h.target };
+}
+
+
+// ===== Этапы проектов: когда завершены =====
+// Последнее событие stage-done каждого этапа решает его состояние; день — игровой день этого события.
+function stageDoneInfo(log) {
+  const map = new Map();
+  const evs = log.filter(e => !e.deleted && e.type === 'plan' && e.payload?.op === 'stage-done').sort(actOrder);
+  for (const e of evs) map.set(e.payload.stageId, { projectId: e.payload.projectId, done: e.payload.done, ts: e.ts, day: cDayKey(e.ts), entryId: e.id });
+  return map;
+}
+
+// ===== Квесты — долгие цели =====
+// Прогресс выводится из фактов (закладки, завершённые тренировки, этапы): исправление факта пересчитывает
+// и прогресс, и дату выполнения. Одно действие может продвинуть несколько целей.
+function computeQuests(log, T, B, projects, stages) {
+  const map = new Map();
+  for (const e of actEvents(log, 'quest-')) {
+    const p = e.payload;
+    if (p.k === 'quest-add') {
+      if (map.has(p.questId)) continue;
+      map.set(p.questId, { id: p.questId, type: p.type, name: p.name, note: p.note ?? '', status: 'active', created: e.ts,
+        createdDay: cDayKey(e.ts), bookId: p.bookId, target: p.target ?? null, startPage: p.startPage ?? 0,
+        exId: p.exId, varId: p.varId, kg: p.kg, n: p.n, m: p.m, projectId: p.projectId });
+    } else {
+      const q = map.get(p.questId);
+      if (q) q[p.field] = p.value;
+    }
+  }
+  for (const q of map.values()) evaluateQuest(q, T, B, projects, stages);
+  return map;
+}
+
+function evaluateQuest(q, T, B, projects, stages) {
+  q.done = false;
+  q.doneDay = null;
+  q.doneTs = null;
+  q.source = null;
+  if (q.type === 'read') {
+    const b = B.books.get(q.bookId);
+    q.book = b ?? null;
+    if (!b) { q.progress = 'Книга не найдена'; q.next = null; return q; }
+    const target = Math.min(q.target ?? b.pages, b.pages);
+    q.targetPage = target;
+    const cur = Math.min(b.maxPos, target);
+    q.cur = cur;
+    q.left = Math.max(0, target - b.maxPos);
+    q.during = Math.max(0, b.maxPos - Math.max(q.startPage, b.start));
+    q.ratio = target > 0 ? cur / target : 0;
+    q.progress = `${cur} / ${target}, осталось ${q.left}`;
+    const hit = b.reads.filter(r => !r.del).find(r => r.after && r.after.max >= target);
+    if (b.maxPos >= target) {
+      q.done = true;
+      q.doneDay = hit?.day ?? cDayKey(b.created);
+      q.doneTs = hit?.ts ?? b.created;
+      q.source = hit ? { read: hit.id } : null;
+    }
+    q.next = q.done ? null : `Читать «${b.title}» с с. ${b.position}`;
+  } else if (q.type === 'skill') {
+    const def = resolveDef(T.catalog, q.exId, q.varId);
+    q.def = def;
+    const s = T.series.get(seriesKey(def, def.measure === 'load' ? q.kg : undefined));
+    const sessions = s ? s.sessions : [];
+    let best = 0;
+    let bestRec = null;
+    for (const x of sessions) {
+      const c = Math.min(q.n, x.sets.filter(v => v >= q.m).length);
+      if (c > best) { best = c; bestRec = x; }
+      if (!q.done && c >= q.n) {
+        q.done = true;
+        q.doneDay = x.day;
+        q.doneTs = x.ts;
+        q.source = { wo: x.woId };
+      }
+    }
+    q.cur = best;
+    q.ratio = best / q.n;
+    q.best = bestRec;
+    q.progress = `${best} из ${q.n} ${q.n === 1 ? 'подхода' : 'подходов'} ${poWord(q.m, def.measure)}${best && bestRec ? ` (лучшее — ${fmtDate(bestRec.day)})` : ''}`;
+    q.condition = `${setsWord(q.n)} ${poWord(q.m, def.measure)} в одной тренировке · ${def.name}, ${def.varName.toLowerCase()}${def.measure === 'load' && q.kg !== undefined ? `, ${fmtNum(q.kg)} кг` : ''}`;
+    q.next = q.done ? null : `Тренировка: ${def.name.toLowerCase()} (${def.varName.toLowerCase()})`;
+  } else {
+    const proj = projects.get(q.projectId);
+    q.project = proj ?? null;
+    if (!proj) { q.progress = 'Проект не найден'; q.next = null; return q; }
+    const list = proj.list;
+    const doneCount = list.filter(st => st.done).length;
+    q.cur = doneCount;
+    q.ratio = list.length ? doneCount / list.length : 0;
+    q.progress = `${doneCount} из ${list.length} ${plural(list.length, ['этапа', 'этапов', 'этапов'])}`;
+    q.nextStage = list.find(st => !st.done) ?? null;
+    q.next = q.nextStage ? q.nextStage.name : null;
+    if (list.length && doneCount === list.length) {
+      const last = list.map(st => stages.get(st.id)).filter(Boolean).sort((a, b) => b.ts - a.ts)[0];
+      q.done = true;
+      q.doneDay = last?.day ?? q.createdDay;
+      q.doneTs = last?.ts ?? q.created;
+      q.source = { project: proj.id };
+    }
+  }
+  return q;
+}
+
+// Цель «Навык», уже выполненная по истории: первая подходящая тренировка (для предупреждения при создании)
+function skillAlreadyDone(T, exId, varId, kg, n, m) {
+  const def = resolveDef(T.catalog, exId, varId);
+  const s = T.series.get(seriesKey(def, def.measure === 'load' ? kg : undefined));
+  return s?.sessions.find(x => x.sets.filter(v => v >= m).length >= n) ?? null;
+}
+
+// ===== Дни развития =====
+// День засчитывается один раз, если есть реальное чтение (страницы или старый квест чтения), непустая
+// завершённая тренировка, завершённый этап проекта или выполненный шаблон плана. План, вход, уход
+// и получение достижения день не засчитывают.
+function computeDays(log, T, B, projects, stages) {
+  const days = new Map();
+  const day = d => {
+    if (!days.has(d)) days.set(d, { day: d, reading: new Map(), workouts: [], stages: [], actions: [], dev: false });
+    return days.get(d);
+  };
+  for (const [d, rec] of B.byDay) {
+    for (const r of rec.reads) {
+      const x = day(d).reading.get(r.bookId) ?? { bookId: r.bookId, unique: 0, reread: 0, lastReadId: null };
+      x.unique += r.unique;
+      x.reread += r.reread;
+      x.lastReadId = r.id;
+      day(d).reading.set(r.bookId, x);
+    }
+  }
+  for (const [d, list] of T.byDay) {
+    for (const rec of list) {
+      if (rec.kind === 'workout') {
+        const w = T.map.get(rec.id);
+        day(d).workouts.push({ id: w.id, sets: w.setCount, ex: w.itemList.filter(it => it.active.length).length, legacy: false });
+      } else {
+        day(d).workouts.push({ id: rec.id, legacy: true, prog: rec.prog, questId: rec.questId });
+      }
+    }
+  }
+  for (const [stageId, st] of stages) {
+    if (!st.done) continue;
+    const proj = projects.get(st.projectId);
+    const stage = proj?.stages.get(stageId);
+    if (!stage || stage.removed) continue;
+    day(st.day).stages.push({ projectId: st.projectId, stageId, name: stage.name, project: proj.name });
+  }
+  for (const e of log) {
+    if (e.deleted || (e.type ?? 'quest') !== 'quest') continue;
+    if (LEGACY_WORKOUT_QUESTS.includes(e.questId)) continue; // это тренировки — уже учтены выше, один раз
+    const reading = LEGACY_READING_QUESTS.includes(e.questId);
+    if (!reading && !PLAN_TEMPLATES.includes(e.questId)) continue;
+    const q = QUESTS.find(x => x.id === e.questId);
+    day(e.payload?.gameDay ?? cDayKey(e.ts)).actions.push({ id: e.id, questId: e.questId, name: e.payload?.names?.project ? `${e.payload.names.project} › ${e.payload.names.stage}` : (q?.name ?? e.questId), reading });
+  }
+  for (const d of days.values()) {
+    const pages = [...d.reading.values()].reduce((t, x) => t + x.unique + x.reread, 0);
+    d.pages = pages;
+    d.dev = pages > 0 || d.workouts.length > 0 || d.stages.length > 0 || d.actions.length > 0;
+  }
+  return days;
+}
+
+// Строки итога дня: конкретные факты
+function dayLines(d, B) {
+  if (!d) return [];
+  const out = [];
+  for (const x of d.reading.values()) {
+    const b = B.books.get(x.bookId);
+    const n = x.unique + x.reread;
+    if (!n && !x.unique) continue;
+    out.push({ kind: 'read', id: x.lastReadId, text: `${x.unique} ${plural(x.unique, PAGE)} «${b?.title ?? 'книга'}»${x.reread ? `, перечитано ${x.reread}` : ''}` });
+  }
+  for (const w of d.workouts) {
+    out.push(w.legacy
+      ? { kind: 'legacy', id: w.id, text: w.prog ? 'Тренировка по старой программе' : 'Тренировка (старый квест)' }
+      : { kind: 'wo', id: w.id, text: `${w.ex} ${plural(w.ex, ['упражнение', 'упражнения', 'упражнений'])}, ${w.sets} ${plural(w.sets, PODHOD)}` });
+  }
+  for (const st of d.stages) out.push({ kind: 'stage', id: st.stageId, text: st.name, sub: st.project });
+  for (const a of d.actions) out.push({ kind: 'action', id: a.id, text: a.reading ? `${a.name} (без страниц)` : a.name });
+  return out;
+}
+
+// ===== Достижения 2.0 =====
+// Дата и основание — факт, на котором условие выполнилось. Отмена факта сдвигает или снимает достижение.
+function computeFeats(T, B, Q, days, projects, stages) {
+  const workoutRecs = [...T.byDay].flatMap(([d, l]) => l.map(r => ({ ...r, day: d }))).sort((a, b) => (a.ts - b.ts) || (a.id < b.id ? -1 : 1));
+  const reads = [...B.reads.values()].filter(r => !r.del && r.pages > 0).sort((a, b) => a.ts - b.ts);
+  const src = rec => rec.kind === 'workout' ? { wo: rec.id } : rec.kind === 'quest' ? { quest: rec.id } : null;
+  return FEATS.map(f => {
+    const c = f.cond;
+    let hit = null;
+    let cur = 0;
+    if (c.type === 'reads') {
+      cur = reads.length;
+      const r = reads[c.count - 1];
+      if (r) hit = { day: r.day, ts: r.ts, source: { read: r.id } };
+    } else if (c.type === 'pages') {
+      let sum = 0;
+      for (const r of reads) {
+        sum += r.unique;
+        if (!hit && sum >= c.count) hit = { day: r.day, ts: r.ts, source: { read: r.id } };
+      }
+      cur = sum;
+    } else if (c.type === 'booksFinished') {
+      const fin = B.list.filter(b => b.finishedRead).map(b => b.finishedRead).sort((a, b) => a.ts - b.ts);
+      cur = fin.length;
+      const r = fin[c.count - 1];
+      if (r) hit = { day: r.day, ts: r.ts, source: { read: r.id } };
+    } else if (c.type === 'workouts') {
+      cur = workoutRecs.length;
+      const r = workoutRecs[c.count - 1];
+      if (r) hit = { day: r.day, ts: r.ts, source: src(r) };
+    } else if (c.type === 'workoutsInMonth') {
+      const byMonth = new Map();
+      for (const r of workoutRecs) {
+        const m = r.day.slice(0, 7);
+        byMonth.set(m, (byMonth.get(m) ?? 0) + 1);
+        cur = Math.max(cur, byMonth.get(m));
+        if (!hit && byMonth.get(m) >= c.count) hit = { day: r.day, ts: r.ts, source: src(r) };
+      }
+    } else if (c.type === 'nxm') {
+      const cand = [...T.series.values()].filter(s => s.def.exId === c.exId).flatMap(s => s.sessions)
+        .filter(x => x.sets.filter(v => v >= c.m).length >= c.n).sort((a, b) => a.ts - b.ts);
+      if (cand[0]) hit = { day: cand[0].day, ts: cand[0].ts, source: { wo: cand[0].woId } };
+      cur = cand.length ? c.n : 0;
+    } else if (c.type === 'questsDone') {
+      const done = [...Q.values()].filter(q => q.done).sort((a, b) => a.doneTs - b.doneTs);
+      cur = done.length;
+      const q = done[c.count - 1];
+      if (q) hit = { day: q.doneDay, ts: q.doneTs, source: { quest: q.id } };
+    } else if (c.type === 'projectsDone') {
+      const done = [...projects.values()].filter(p => p.complete).map(p => {
+        const last = p.list.map(st => stages.get(st.id)).filter(Boolean).sort((a, b) => b.ts - a.ts)[0];
+        return { p, day: last?.day, ts: last?.ts ?? 0 };
+      }).filter(x => x.day).sort((a, b) => a.ts - b.ts);
+      cur = done.length;
+      const x = done[c.count - 1];
+      if (x) hit = { day: x.day, ts: x.ts, source: { project: x.p.id } };
+    } else if (c.type === 'devDays') {
+      const list = [...days.values()].filter(d => d.dev).map(d => d.day).sort();
+      cur = list.length;
+      const d = list[c.count - 1];
+      if (d) hit = { day: d, ts: cDayStart(d), source: { day: d } };
+    }
+    return { ...f, unlocked: Boolean(hit), cur: Math.min(cur, c.count ?? 1), target: c.count ?? c.n, ...(hit ?? {}) };
+  });
 }

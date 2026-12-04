@@ -107,6 +107,9 @@ function validateConfig() {
       if (ex && !ex.variants.some(x => x.id === v)) errors.push(`LEGACY_PROGRAM_MAP: неизвестный вариант ${c.exId}/${v}`);
     });
   }));
+  PLAN_TEMPLATES.concat(LEGACY_READING_QUESTS, LEGACY_WORKOUT_QUESTS).forEach(id => { if (!questIds.has(id)) errors.push(`Шаблон плана: неизвестный квест ${id}`); });
+  const featIds = new Set();
+  FEATS.forEach(f => { if (featIds.has(f.id)) errors.push(`Повтор id достижения: ${f.id}`); featIds.add(f.id); });
   if (!GROWTH_RULES.bookMilestones.every((p, i, a) => p > 0 && p <= 100 && (i === 0 || p > a[i - 1]))) errors.push('GROWTH_RULES.bookMilestones: возрастающие проценты 1–100');
   Object.values(GROWTH_RULES.rewards).forEach(r => { if (!statIds.has(r.stat)) errors.push(`GROWTH_RULES.rewards: неизвестный стат ${r.stat}`); });
   LEISURE.allowanceHistory.forEach((h, i) => {
@@ -614,6 +617,12 @@ function computeState(log) {
   const fullQuests = quests.filter(isFullCompletion);
   const view = { hero, stats, totalXp, quests, fullQuests, purchases, careFullDays: careDays.length, careDaysList: careDays, plan,
     training, books, actRewards, goals: computeGoals(log), habits: computeHabits(log) };
+  // Долгие цели, дни развития и достижения 2.0 — из фактов журнала
+  view.projects = computeProjects(log);
+  view.stages = stageDoneInfo(log);
+  view.questGoals = computeQuests(log, training, books, view.projects, view.stages);
+  view.days = computeDays(log, training, books, view.projects, view.stages);
+  view.feats = computeFeats(training, books, view.questGoals, view.days, view.projects, view.stages);
   view.achievements = ACHIEVEMENTS.map(a => {
     const result = evaluateCondition(a.condition, view);
     const claim = claims.get(a.id);
@@ -1553,7 +1562,7 @@ function render() {
     <h1>${tier.name} <span class="lvl">· ур. ${view.hero.level}</span></h1>
     ${renderLevelBar(view.hero, BALANCE.hero)}
     <div class="bar-label">
-      Всего опыта: ${view.totalXp} · <span class="gold">${goldLabel(view.gold)}</span>
+      Всего опыта: ${view.totalXp}
       ${top ? ` · Путь: ${top.name}` : ''}
     </div>`);
 
@@ -1566,63 +1575,13 @@ function render() {
       </div>`;
   })}`);
 
-  // Квадратики статов: иконка, название, число доступных сегодня квестов
-  const projectsTab = ui.questStat === 'projects';
-  const questStat = STATS.find(s => s.id === ui.questStat) ?? STATS[0];
-  const activeProjects = [...getProjects().values()].filter(p => !p.archived).length;
-  setHtml('quest-tabs', html`${STATS.map(s => {
-    const available = QUESTS.filter(q => q.stat === s.id && questLeft(q) > 0).length;
-    return html`
-      <button class="stat-tab ${!projectsTab && s.id === questStat.id ? 'active' : ''}" style="--c: ${s.color}"
-              data-quest-stat="${s.id}" title="${s.name}">
-        ${iconImg(s.icon, 'stat-tab-icon')}
-        <span class="stat-tab-name">${s.name}</span>
-        <span class="stat-tab-count">${available}</span>
-      </button>`;
-  })}
-    <button class="stat-tab tasks-tab ${projectsTab ? 'active' : ''}" style="--c: var(--gold)" data-quest-stat="projects" title="Мои задачи">
-      <span class="stat-tab-icon tasks-icon" aria-hidden="true">☰</span>
-      <span class="stat-tab-name">Мои задачи</span>
-      <span class="stat-tab-count">${activeProjects || ''}</span>
-    </button>`);
-
-  // Квесты выбранного стата
-  const picksToday = picksForDay(gameDayKey(Date.now()));
-  document.getElementById('quests').hidden = projectsTab;
-  document.getElementById('projects-box').hidden = !projectsTab;
-  if (projectsTab) renderProjects();
-  else setHtml('quests', html`${QUESTS.filter(q => q.stat === questStat.id).map(q => renderCatalogRow(q, questStat, view.plan.rules, picksToday))}`);
-
-  setHtml('shop', html`
-    <p class="today-note">Золото: ${goldLabel(view.gold)}. Магазин открыт всегда — пропуски и неотмеченные дела его не закрывают.</p>
-    ${REWARDS.filter(r => !r.retired).map(r => rewardButton(r, view))}`);
-
-    const unlockedCount = view.achievements.filter(a => a.unlocked).length;
-  setHtml('achievements', html`
-    <p class="bar-label">Открыто: ${unlockedCount} / ${view.achievements.length}</p>
-    ${view.achievements.map(a => {
-      let status = '';
-      if (a.unlocked && a.claimed) status = ' · получено ✓';
-      else if (!a.unlocked && a.claimed) status = ' · награда вернётся при выполнении условий';
-      return html`
-        <div class="ach ${a.unlocked ? '' : 'locked'} ${a.ready ? 'ready' : ''}">
-          ${iconImg(a.unlocked ? (a.image ?? ASSETS.trophy) : ASSETS.lock, 'ach-icon')}
-          <div class="ach-body">
-            <strong>${a.name}</strong> <span class="gold">+${goldLabel(a.gold)}</span>
-            <small>${a.desc} · ${a.current} / ${a.target}${status}</small>
-            ${a.unlocked ? '' : renderBar(a.current, a.target)}
-            ${a.ready ? html`<button class="claim-btn" data-claim="${a.id}">Забрать награду</button>` : ''}
-          </div>
-        </div>`;
-    })}`);
-  document.querySelectorAll('.ach-badge').forEach(el => { el.textContent = view.readyCount || ''; });
+  // «Квесты»: долгие цели, разовые шаблоны плана, задачи и этапы (screens.js); магазина и старой витрины ачивок нет
+  renderQuestBoard(view);
   renderNow(view);      // «Сегодня»: книга, тренировка, возвращение, цели, подсказки (screens.js)
   renderGrowth(view);   // «Герой»: ветки развития, неделя, фото, привычки (screens.js)
   renderFlow(view);     // занятие, итог, полка (screens.js)
-  renderToday();
   scheduleRestTimer();
   renderCare(view);
-  renderLeisure(view);
   updatePendingBadge();
   updateBackupHint();
   updateConfigWarning();
@@ -1687,10 +1646,12 @@ function celebrate(before, after) {
     showEffect(ASSETS.levelUp, `Уровень ${after.hero.level}`, newTier !== oldTier ? `Новый облик: ${newTier.name}` : 'Герой стал сильнее');
     notes.push(`🎉 Уровень героя ${after.hero.level}`);
   }
-  after.achievements.forEach((a, i) => {
-    if (!a.unlocked || before.achievements[i].unlocked) return;
-    notes.push(a.claimed ? `🏆 ${a.name} снова получена (+${a.claimGold} 🪙)` : `🏆 Доступна награда: ${a.name}`);
+  after.feats.forEach((f, i) => {
+    if (f.unlocked && !before.feats[i].unlocked) notes.push(`🏆 Достижение: ${f.name}`);
   });
+  for (const q of after.questGoals.values()) {
+    if (q.done && !before.questGoals.get(q.id)?.done) notes.push(`🎯 Цель выполнена: ${q.name}`);
+  }
   return notes;
 }
 
@@ -1853,15 +1814,22 @@ db.auth.onAuthStateChange((event, session) => {
 // ===== Раскладка: экраны и вкладки =====
 // Состояние интерфейса: что открыто. Запоминается на устройстве.
 const UI_KEY = 'life-rpg-ui';
-const UI_VERSION = 3; // v3 (2.0): «Сегодня» — книга и тренировка; план, уход и развлечения свёрнуты по умолчанию
-const SCREENS = ['today', 'hero', 'quests', 'shop', 'achievements', 'flow'];
+const UI_VERSION = 4; // v4: три раздела — «Сегодня», «Квесты», «Герой»; магазин и ачивки — в «Герой» (архив и достижения)
+const SCREENS = ['today', 'quests', 'hero', 'flow'];
 // Второстепенные разделы «Сегодня» свёрнуты, пока игрок их не раскроет
 const FOLD_DEFAULTS = { tasks: false, care: false, leisure: false };
+// Сохранённые старые вкладки: магазин → архив героя, ачивки → достижения героя
+const OLD_SCREENS = { shop: ['hero', 'h-archive'], achievements: ['hero', 'h-feats'] };
 const ui = { v: UI_VERSION, screen: 'today', right: 'shop', questStat: STATS[0].id, folds: {}, open: {} };
 try {
   const stored = JSON.parse(localStorage.getItem(UI_KEY)) || {};
   if (stored.v === UI_VERSION) Object.assign(ui, stored);
-  else Object.assign(ui, { right: stored.right ?? ui.right, questStat: stored.questStat ?? ui.questStat, open: stored.open ?? {} });
+  else Object.assign(ui, { open: stored.open ?? {}, flow: stored.flow ?? null, screen: stored.screen ?? 'today' });
+  if (OLD_SCREENS[ui.screen]) {
+    const [screen, section] = OLD_SCREENS[ui.screen];
+    ui.screen = screen;
+    ui.open = { ...(ui.open ?? {}), [section]: true };
+  }
 } catch (e) {
   // хранилище недоступно — используем значения по умолчанию
 }
@@ -1917,7 +1885,11 @@ document.addEventListener('click', (e) => {
   const screenBtn = e.target.closest('[data-go-screen]');
   if (screenBtn) {
     ui.screen = screenBtn.dataset.goScreen;
-    if (ui.screen === 'shop' || ui.screen === 'achievements') ui.right = ui.screen;
+    if (OLD_SCREENS[ui.screen]) {
+      const [screen, section] = OLD_SCREENS[ui.screen];
+      ui.screen = screen;
+      ui.open[section] = true;
+    }
     saveUi();
     applyUi();
     window.scrollTo(0, 0);
@@ -2479,7 +2451,7 @@ async function cancelEntry(id) {
   sync();
 }
 
-document.getElementById('leisure-wrap').addEventListener('click', (e) => {
+document.getElementById('leisure-wrap')?.addEventListener('click', (e) => {
   const panelBtn = e.target.closest('[data-leisure-panel]');
   if (panelBtn) {
     const panel = panelBtn.dataset.leisurePanel;
@@ -2499,7 +2471,7 @@ document.getElementById('leisure-wrap').addEventListener('click', (e) => {
 });
 
 const leisureFormBox = document.getElementById('leisure-form-box');
-leisureFormBox.addEventListener('click', (e) => {
+leisureFormBox?.addEventListener('click', (e) => {
   const quick = e.target.closest('[data-quick-minutes]');
   if (quick) {
     const form = document.getElementById('leisure-form');
@@ -2514,7 +2486,7 @@ leisureFormBox.addEventListener('click', (e) => {
     render();
   }
 });
-leisureFormBox.addEventListener('input', (e) => {
+leisureFormBox?.addEventListener('input', (e) => {
   const form = e.target.form;
   if (!form) return;
   readLeisureForm(form);
@@ -2522,7 +2494,7 @@ leisureFormBox.addEventListener('input', (e) => {
     form.querySelectorAll('[data-quick-minutes]').forEach(b => b.classList.toggle('active', b.dataset.quickMinutes === form.minutes.value));
   }
 });
-leisureFormBox.addEventListener('submit', (e) => {
+leisureFormBox?.addEventListener('submit', (e) => {
   e.preventDefault();
   saveLeisure(e.target);
 });
@@ -2786,7 +2758,10 @@ function validPlanPayload(p) {
     case 'pick-add':
       return id(p.pickId) && /^\d{4}-\d{2}-\d{2}$/.test(p.day) && p.ref && (
         (p.ref.kind === 'quest' && id(p.ref.questId))
-        || (p.ref.kind === 'stage' && id(p.ref.projectId) && id(p.ref.stageId)));
+        || (p.ref.kind === 'stage' && id(p.ref.projectId) && id(p.ref.stageId))
+        || (p.ref.kind === 'book' && id(p.ref.bookId))
+        || (p.ref.kind === 'workout' && id(p.ref.slot))
+        || (p.ref.kind === 'goal' && id(p.ref.goalId)));
     case 'pick-remove': return id(p.pickId);
     case 'pick-move': return id(p.pickId) && /^\d{4}-\d{2}-\d{2}$/.test(p.day);
     case 'session-start':
@@ -2848,8 +2823,13 @@ function getProjects() {
   return projectsCache.value;
 }
 
+// Ключ пункта плана: один пункт на квест, этап, книгу или цель в день; тренировок может быть несколько (slot)
 function refKey(ref) {
-  return ref.kind === 'quest' ? `quest:${ref.questId}` : `stage:${ref.stageId}`;
+  if (ref.kind === 'quest') return `quest:${ref.questId}`;
+  if (ref.kind === 'stage') return `stage:${ref.stageId}`;
+  if (ref.kind === 'book') return `book:${ref.bookId}`;
+  if (ref.kind === 'goal') return `goal:${ref.goalId}`;
+  return `workout:${ref.slot}`;
 }
 
 // Все карточки плана (не убранные) с действующей датой: перенос (pick-move) сохраняет id карточки,
@@ -2889,6 +2869,7 @@ function picksForDay(dayKey) {
     const k = refKey(p.ref);
     if (seen.has(k)) continue;
     if (p.ref.kind === 'quest' && !QUESTS.some(q => q.id === p.ref.questId)) continue;
+    if (!['quest', 'stage', 'book', 'workout', 'goal'].includes(p.ref.kind)) continue;
     if (p.ref.kind === 'stage') {
       const proj = projects.get(p.ref.projectId);
       const st = proj?.stages.get(p.ref.stageId);
@@ -4296,12 +4277,12 @@ document.getElementById('quests').addEventListener('click', (e) => {
   completeQuest(id);
 });
 
-document.getElementById('shop').addEventListener('click', (e) => {
+document.getElementById('shop')?.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-reward]');
   if (btn && !btn.disabled) buyReward(btn.dataset.reward);
 });
 
-document.getElementById('achievements').addEventListener('click', (e) => {
+document.getElementById('achievements')?.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-claim]');
   if (btn) claimAchievement(btn.dataset.claim);
 });
